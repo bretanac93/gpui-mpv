@@ -6,6 +6,9 @@
 //! - `element` is the gpui element that the video shows through.
 //! - `stats` says how presentation is going.
 //! - `shut_down` stops rendering and frees mpv's render context.
+//!
+//! Each also provides `toggle_fullscreen`, because the way that keeps video
+//! moving differs between systems.
 
 use std::time::Duration;
 
@@ -27,7 +30,7 @@ pub struct Stats {
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::Surface;
+pub use macos::{Surface, toggle_fullscreen};
 
 #[cfg(not(target_os = "macos"))]
 compile_error!("the PoC has no video surface for this OS yet");

@@ -276,6 +276,10 @@ impl PlayerView {
                     "mpv dropped: {} vo, {} decoder",
                     state.vo_drops, state.decoder_drops
                 ),
+                format!(
+                    "audio/video offset: {:.0} ms",
+                    state.av_offset.unwrap_or(0.) * 1000.
+                ),
                 format!("drawn: {}, skipped: {}", surface.drawn, surface.skipped),
                 format!(
                     "since opened: longest gap {} ms, slowest frame {} ms",
@@ -315,7 +319,7 @@ impl Render for PlayerView {
             }))
             .on_action(cx.listener(|this, _: &NextAudio, _, _| this.send(Command::NextAudio)))
             .on_action(cx.listener(Self::toggle_stats))
-            .on_action(|_: &ToggleFullscreen, window, _| window.toggle_fullscreen())
+            .on_action(|_: &ToggleFullscreen, window, _| surface::toggle_fullscreen(window))
             .on_action(|_: &Quit, _, cx| cx.quit())
             .size_full()
             .relative()
@@ -370,7 +374,7 @@ async fn stress_test(
 
     let before = start(&view, cx)?;
     for _ in 0..2 {
-        cx.update(|window, _| window.toggle_fullscreen())?;
+        cx.update(|window, _| surface::toggle_fullscreen(window))?;
         wait(cx, 2_500).await;
     }
     report(&view, cx, "fullscreen", before)

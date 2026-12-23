@@ -39,7 +39,7 @@ HDR state was not recorded.
 | 2 | Hardware decoding | Pass, measured: `videotoolbox` for every file, 10-bit included |
 | 3 | Controls over the video | Pass, seen |
 | 4 | 10 resizes in 6 s at 4K60 | Pass, measured: longest gap 29 to 38 ms, focused and unfocused. Resizing by hand also looked right |
-| 5 | Fullscreen on and off | **Fail** with native fullscreen, measured: 316 to 332 ms without a new frame. It looked fine by eye |
+| 5 | Fullscreen on and off | Pass with borderless fullscreen, which `f` uses, measured: see below. **Fail** with native fullscreen, measured: 316 to 344 ms without a new frame, though it looked fine by eye |
 | 6 | Display scaling | Not confirmed on the 2x display |
 | 7 | Seek, audio and subtitle switching | Pass, seen, and covered by an automated test |
 | 8 | HTTPS URL that redirects | Partly: HTTPS playback and an HTTP redirect each work. Seeking over HTTPS is not confirmed |
@@ -76,9 +76,12 @@ Run test 4 and 5 with `GPUI_MPV_STRESS_TEST=1`.
   to 200 ms before it sends another. Before this was fixed, resizing caused
   gaps of about 330 ms and 26 to 88 dropped frames per run.
 - **Native fullscreen stops new frames for about a third of a second** each
-  way, because Core Animation does not ask for any during the animation. gpui's
-  borderless `toggle_simple_fullscreen` had gaps of 50 and 76 ms, which would
-  pass.
+  way, because Core Animation does not ask for any during the animation. Audio
+  and video stay in sync: mpv's `avsync` stayed within about 5 ms throughout.
+  The player uses gpui's borderless `toggle_simple_fullscreen` instead, with
+  gaps of 41 to 49 ms. It covers the current screen and does not get a Space of its
+  own. gpui only has it on macOS, so each surface module chooses its own way.
+  The window's green button still uses native fullscreen.
 - gpui needs Xcode's separately installed Metal toolchain. Its
   `runtime_shaders` feature avoids that.
 

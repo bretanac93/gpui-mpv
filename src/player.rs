@@ -68,6 +68,8 @@ pub struct Snapshot {
     pub fps: String,
     pub vo_drops: String,
     pub decoder_drops: String,
+    /// Seconds that the video is ahead of the audio (negative) or behind it.
+    pub av_offset: Option<f64>,
     pub mpv_version: String,
     pub error: Option<String>,
 }
@@ -245,6 +247,7 @@ fn run(core: &Core, source: &CStr, commands: &Receiver<Command>, snapshot: &Mute
                 vo_drops: core.property(c"frame-drop-count"),
                 decoder_drops: core.property(c"decoder-frame-drop-count"),
                 fps: core.property(c"container-fps"),
+                av_offset: core.number(c"avsync"),
                 mpv_version: core.property(c"mpv-version"),
                 error: error.clone(),
             });
