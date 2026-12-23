@@ -4,8 +4,8 @@ A proof of concept that plays video with libmpv inside a
 [gpui](https://github.com/zed-industries/gpui) window, with gpui content drawn
 on top. mpv draws into its own native surface below gpui's.
 
-It is not a library yet. Today it opens one file or URL on macOS and shows a
-translucent gpui rectangle over the video. There are no player controls.
+It is not a library yet. Today it is one small player that works on macOS only,
+with a control bar and a stats overlay drawn over the video.
 
 ## Run
 
@@ -17,7 +17,17 @@ cargo run --release -- media/hevc-2160p60.mkv
 ```
 
 Set `GPUI_MPV_LIBMPV` to the full path of the library if it isn't found.
-Press `q` to quit.
+Pass `-` instead of a file to read the source from standard input, which keeps
+a private URL out of the process list.
+
+| Key | Action |
+|---|---|
+| `space` | Play or pause |
+| `left`, `right` | Seek 10 seconds |
+| `f` | Fullscreen |
+| `s`, `a` | Next subtitle, next audio track |
+| `i` | Stats |
+| `q` | Quit |
 
 ## Licence
 

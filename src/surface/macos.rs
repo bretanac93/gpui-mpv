@@ -12,6 +12,7 @@
 // Apple deprecated OpenGL. It is the only render API mpv has on macOS.
 #![allow(deprecated)]
 
+use super::Stats;
 use crate::{
     ffi::{self, OpenGlFbo, OpenGlInitParams, RenderContext, RenderParam},
     player::{Core, Starter},
@@ -29,12 +30,12 @@ use std::{
     ffi::{c_char, c_int, c_void},
     ptr::{self, NonNull},
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicPtr, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[link(name = "OpenGL", kind = "framework")]
@@ -67,6 +68,25 @@ const PIXEL_FORMAT: &[c_int] = &[99, 0x3200, 73, 5, 0];
 /// Bits per channel of the layer's buffers. HDR would need a float format.
 const DEPTH: c_int = 8;
 
+#[derive(Default)]
+struct Timing {
+    stats: Stats,
+    last_frame: Option<Instant>,
+}
+
+impl Timing {
+    fn frame_drawn(&mut self) {
+        let now = Instant::now();
+        self.stats.drawn += 1;
+        if let Some(last) = self.last_frame.replace(now)
+            && now - last > self.stats.longest_gap
+        {
+            self.stats.longest_gap = now - last;
+            self.stats.longest_gap_frame = self.stats.drawn;
+        }
+    }
+}
+
 /// The OpenGL context, and mpv's render context inside it.
 struct Renderer {
     core: Arc<Core>,
@@ -76,10 +96,7 @@ struct Renderer {
     mpv: AtomicPtr<RenderContext>,
     /// Set when mpv has a new frame, and cleared by drawing it.
     frame_pending: AtomicBool,
-    /// New frames drawn, and new frames that Core Animation never asked for.
-    /// mpv counts neither kind as dropped, so its own counters aren't enough.
-    drawn: AtomicU64,
-    skipped: AtomicU64,
+    timing: Mutex<Timing>,
 }
 
 // SAFETY: The context is only used while its lock is held, and the other
@@ -112,8 +129,7 @@ impl Renderer {
             context,
             mpv: AtomicPtr::new(ptr::null_mut()),
             frame_pending: AtomicBool::new(false),
-            drawn: AtomicU64::new(0),
-            skipped: AtomicU64::new(0),
+            timing: Mutex::default(),
         })
     }
 
@@ -158,7 +174,7 @@ impl Renderer {
             RenderParam::END,
         ];
         if self.frame_pending.swap(false, Ordering::AcqRel) {
-            self.drawn.fetch_add(1, Ordering::Relaxed);
+            self.timing.lock().unwrap().frame_drawn();
         }
         // SAFETY: The context lock keeps `mpv` alive, and the parameters
         // outlive the call.
@@ -171,7 +187,7 @@ impl Renderer {
         if !self.frame_pending.swap(false, Ordering::AcqRel) {
             return;
         }
-        self.skipped.fetch_add(1, Ordering::Relaxed);
+        self.timing.lock().unwrap().stats.skipped += 1;
         let mpv = self.mpv.load(Ordering::Acquire);
         let mut skip = 1;
         let mut params = [
@@ -343,6 +359,7 @@ enum Wake {
 
 pub struct Surface {
     view: NativeView,
+    renderer: Arc<Renderer>,
     wake: SyncSender<Wake>,
     stopping: Arc<AtomicBool>,
     finished: Receiver<()>,
@@ -370,7 +387,7 @@ impl Surface {
         let stopping = Arc::new(AtomicBool::new(false));
         let layer = SharedLayer(layer);
         thread::Builder::new().name("mpv-render".into()).spawn({
-            let (wake, stopping) = (wake.clone(), stopping.clone());
+            let (wake, stopping, renderer) = (wake.clone(), stopping.clone(), renderer.clone());
             move || {
                 let layer = layer;
                 if let Err(error) = render(&renderer, &layer, wake, &woken, &stopping, starter) {
@@ -381,6 +398,7 @@ impl Surface {
         })?;
         Ok(Self {
             view,
+            renderer,
             wake,
             stopping,
             finished,
@@ -389,6 +407,18 @@ impl Surface {
 
     pub fn element(&self) -> impl IntoElement + use<> {
         self.view.clone()
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.renderer.timing.lock().unwrap().stats
+    }
+
+    /// Starts the longest gap and the slowest frame over.
+    pub fn reset_timing(&self) {
+        let mut timing = self.renderer.timing.lock().unwrap();
+        timing.stats.longest_gap = Duration::ZERO;
+        timing.stats.slowest_frame = Duration::ZERO;
+        timing.last_frame = None;
     }
 
     /// Stops rendering and frees mpv's render context, and reports whether that
@@ -433,11 +463,16 @@ fn render(
             continue;
         }
         renderer.frame_pending.store(true, Ordering::Release);
+        let started = Instant::now();
         autoreleasepool(|_| {
             layer.0.display();
             // This thread has no run loop to commit the change for it.
             CATransaction::flush();
         });
+        {
+            let stats = &mut renderer.timing.lock().unwrap().stats;
+            stats.slowest_frame = stats.slowest_frame.max(started.elapsed());
+        }
         renderer.skip_pending_frame();
         // SAFETY: As above.
         renderer.with_context(|| unsafe { (api.render_context_report_swap)(mpv) });
@@ -450,10 +485,15 @@ fn render(
         unsafe { (api.render_context_free)(mpv) };
     });
     drop(wake);
+    let stats = renderer.timing.lock().unwrap().stats;
     eprintln!(
-        "video: {} frames drawn, {} skipped",
-        renderer.drawn.load(Ordering::Relaxed),
-        renderer.skipped.load(Ordering::Relaxed),
+        "video: {} frames drawn, {} skipped, longest gap {} ms (before frame {}), \
+         slowest frame {} ms",
+        stats.drawn,
+        stats.skipped,
+        stats.longest_gap.as_millis(),
+        stats.longest_gap_frame,
+        stats.slowest_frame.as_millis(),
     );
     Ok(())
 }

@@ -4,7 +4,25 @@
 //!
 //! - `attach` creates the surface and starts rendering into it.
 //! - `element` is the gpui element that the video shows through.
+//! - `stats` says how presentation is going.
 //! - `shut_down` stops rendering and frees mpv's render context.
+
+use std::time::Duration;
+
+/// Counted by us, because mpv only counts the frames that it drops itself.
+#[derive(Clone, Copy, Default)]
+pub struct Stats {
+    /// New frames drawn.
+    pub drawn: u64,
+    /// New frames that the system never asked us to draw.
+    pub skipped: u64,
+    /// The longest time between two new frames. Pauses and seeks count too.
+    pub longest_gap: Duration,
+    /// The new frame that ended the longest gap, counted from 1.
+    pub longest_gap_frame: u64,
+    /// The longest that drawing and presenting one frame took.
+    pub slowest_frame: Duration,
+}
 
 #[cfg(target_os = "macos")]
 mod macos;

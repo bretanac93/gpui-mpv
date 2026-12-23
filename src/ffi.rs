@@ -10,7 +10,6 @@ use std::ffi::{CStr, c_char, c_double, c_int, c_ulong, c_void};
 /// Client API 2.6, which is mpv 0.42.
 const MINIMUM_API: (c_ulong, c_ulong) = (2, 6);
 
-pub const EVENT_NONE: c_int = 0;
 pub const EVENT_SHUTDOWN: c_int = 1;
 pub const EVENT_END_FILE: c_int = 7;
 pub const EVENT_FILE_LOADED: c_int = 8;

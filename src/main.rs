@@ -1,25 +1,43 @@
-//! Smallest proof: mpv video in a native surface, below one gpui rectangle.
+//! The PoC player: a window, controls and keys. The same on every OS.
 
 mod ffi;
 mod player;
 mod surface;
 
 use gpui::{
-    App, Bounds, Context, FocusHandle, KeyBinding, Task, Window, WindowBounds, WindowOptions,
-    actions, div, prelude::*, px, rgba, size,
+    App, Bounds, Context, FocusHandle, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Task, Window, WindowBounds, WindowOptions, actions, canvas, div,
+    prelude::*, px, relative, rgba, size,
 };
-use player::Player;
+use player::{Command, Player, Snapshot};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     process::ExitCode,
     rc::Rc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use surface::Surface;
 
-actions!(player, [Quit]);
+actions!(
+    player,
+    [
+        TogglePause,
+        SeekBack,
+        SeekForward,
+        ToggleFullscreen,
+        NextSubtitle,
+        NextAudio,
+        ToggleStats,
+        Quit
+    ]
+);
 
+const SEEK_STEP: f64 = 10.;
+const REFRESH_INTERVAL: Duration = Duration::from_millis(100);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -32,70 +50,241 @@ struct Playback {
 
 type SharedPlayback = Rc<RefCell<Option<Playback>>>;
 
-struct Proof {
+struct PlayerView {
     playback: SharedPlayback,
+    state: Arc<Snapshot>,
     focus: FocusHandle,
-    clicks: usize,
+    show_stats: bool,
+    /// Where the seek bar was last laid out.
+    seek_bar: Rc<Cell<Bounds<Pixels>>>,
+    /// The position being dragged to, as a fraction of the duration.
+    dragging: Option<f64>,
     _refresh: Task<()>,
 }
 
-impl Proof {
+impl PlayerView {
     fn new(playback: SharedPlayback, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let refresh = cx.spawn(async move |this, cx| {
-            let mut ticks = 0_u32;
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(250))
-                    .await;
-                let interrupted = INTERRUPTED.load(Ordering::Relaxed);
-                let updated = this.update(cx, |this, cx| {
-                    if interrupted {
-                        cx.quit();
-                    }
-                    if ticks.is_multiple_of(8) {
-                        eprintln!("{}", this.status());
-                    }
-                    cx.notify();
-                });
-                if updated.is_err() || interrupted {
+                cx.background_executor().timer(REFRESH_INTERVAL).await;
+                if INTERRUPTED.load(Ordering::Relaxed) {
+                    cx.update(|cx| cx.quit());
                     break;
                 }
-                ticks += 1;
+                if this.update(cx, Self::refresh).is_err() {
+                    break;
+                }
             }
         });
         Self {
             playback,
+            state: Arc::default(),
             focus,
-            clicks: 0,
+            show_stats: false,
+            seek_bar: Rc::default(),
+            dragging: None,
             _refresh: refresh,
         }
     }
 
-    fn status(&self) -> String {
+    /// Redraws only when the player has published a new snapshot.
+    fn refresh(&mut self, cx: &mut Context<Self>) {
         let playback = self.playback.borrow();
         let Some(playback) = playback.as_ref() else {
-            return "closing".into();
+            return;
         };
         let state = playback.player.snapshot();
-        if let Some(error) = &state.error {
-            return format!("error: {error}");
+        if !Arc::ptr_eq(&state, &self.state) {
+            if state.error.is_some() && state.error != self.state.error {
+                eprintln!("{}", error_text(&state));
+            }
+            self.state = state;
+            cx.notify();
         }
-        format!(
-            "{} {}x{}  hwdec: {}  dropped: {} vo, {} decoder  at {} s",
-            state.codec,
-            state.width,
-            state.height,
-            state.hwdec,
-            state.vo_drops,
-            state.decoder_drops,
-            state.position,
-        )
+    }
+
+    fn send(&self, command: Command) {
+        if let Some(playback) = self.playback.borrow().as_ref() {
+            playback.player.send(command);
+        }
+    }
+
+    fn toggle_stats(&mut self, _: &ToggleStats, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_stats = !self.show_stats;
+        if self.show_stats
+            && let Some(playback) = self.playback.borrow().as_ref()
+            && let Some(surface) = &playback.surface
+        {
+            surface.reset_timing();
+        }
+        cx.notify();
+    }
+
+    fn drag_to(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let bar = self.seek_bar.get();
+        if bar.size.width > px(0.) && self.state.duration.is_some() {
+            let fraction = (x - bar.left()) / bar.size.width;
+            self.dragging = Some(f64::from(fraction).clamp(0., 1.));
+            cx.notify();
+        }
+    }
+
+    fn finish_drag(&mut self, cx: &mut Context<Self>) {
+        if let (Some(fraction), Some(duration)) = (self.dragging.take(), self.state.duration) {
+            self.send(Command::SeekTo(fraction * duration));
+            cx.notify();
+        }
+    }
+
+    fn render_controls(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let duration = self.state.duration.unwrap_or(0.);
+        let position = match self.dragging {
+            Some(fraction) => fraction * duration,
+            None => self.state.position.unwrap_or(0.),
+        };
+        div()
+            .id("controls")
+            // Keeps the mouse from reaching the video's native view.
+            .occlude()
+            .absolute()
+            .left(px(24.))
+            .right(px(24.))
+            .bottom(px(24.))
+            .p_3()
+            .flex()
+            .items_center()
+            .gap_4()
+            .rounded_lg()
+            .bg(rgba(0x111827aa))
+            .text_color(gpui::white())
+            .child(
+                div()
+                    .id("play")
+                    .w(px(64.))
+                    .py_1()
+                    .flex()
+                    .justify_center()
+                    .rounded_md()
+                    .bg(rgba(0xffffff22))
+                    .hover(|style| style.bg(rgba(0xffffff44)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, _| this.send(Command::TogglePause)))
+                    .child(if self.state.paused { "Play" } else { "Pause" }),
+            )
+            .child(format_time(position))
+            .child(self.render_seek_bar(position, duration, cx))
+            .child(format_time(duration))
+    }
+
+    fn render_seek_bar(
+        &self,
+        position: f64,
+        duration: f64,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let played = if duration > 0. {
+            (position / duration).clamp(0., 1.) as f32
+        } else {
+            0.
+        };
+        let bounds = self.seek_bar.clone();
+        let view = cx.entity();
+        div()
+            .id("seek-bar")
+            .relative()
+            .flex_1()
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.drag_to(event.position.x, cx);
+                }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(6.))
+                    .rounded_full()
+                    .bg(rgba(0xffffff33))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(played))
+                            .rounded_full()
+                            .bg(rgba(0x60a5faff)),
+                    ),
+            )
+            .child(
+                // Listens on the whole window, so that a drag can leave the bar.
+                canvas(
+                    move |laid_out, _, _| bounds.set(laid_out),
+                    move |_, (), window, _| {
+                        window.on_mouse_event({
+                            let view = view.clone();
+                            move |event: &MouseMoveEvent, phase, _, cx| {
+                                if phase.bubble() && view.read(cx).dragging.is_some() {
+                                    view.update(cx, |this, cx| this.drag_to(event.position.x, cx));
+                                }
+                            }
+                        });
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase.bubble() && event.button == MouseButton::Left {
+                                view.update(cx, |this, cx| this.finish_drag(cx));
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+    }
+
+    fn render_stats(&self) -> impl IntoElement + use<> {
+        let state = &self.state;
+        let surface = self
+            .playback
+            .borrow()
+            .as_ref()
+            .and_then(|playback| playback.surface.as_ref().map(Surface::stats))
+            .unwrap_or_default();
+        div()
+            .absolute()
+            .top(px(24.))
+            .left(px(24.))
+            .p_3()
+            .rounded_lg()
+            .bg(rgba(0x111827aa))
+            .text_color(gpui::white())
+            .text_sm()
+            .children([
+                state.mpv_version.clone(),
+                format!(
+                    "video: {} {}x{} at {} fps",
+                    state.codec, state.width, state.height, state.fps
+                ),
+                format!("hwdec-current: {}", state.hwdec),
+                format!(
+                    "mpv dropped: {} vo, {} decoder",
+                    state.vo_drops, state.decoder_drops
+                ),
+                format!("drawn: {}, skipped: {}", surface.drawn, surface.skipped),
+                format!(
+                    "since opened: longest gap {} ms, slowest frame {} ms",
+                    surface.longest_gap.as_millis(),
+                    surface.slowest_frame.as_millis()
+                ),
+                format!("audio: {}", or_none(&state.audio)),
+                format!("subtitles: {}", or_none(&state.subtitle)),
+            ])
     }
 }
 
-impl Render for Proof {
+impl Render for PlayerView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let video = self
             .playback
@@ -103,33 +292,63 @@ impl Render for Proof {
             .as_ref()
             .and_then(|playback| playback.surface.as_ref())
             .map(Surface::element);
+        let error = self.state.error.is_some().then(|| {
+            div()
+                .absolute()
+                .top_1_2()
+                .w_full()
+                .flex()
+                .justify_center()
+                .text_color(gpui::white())
+                .child(error_text(&self.state))
+        });
         div()
             .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &TogglePause, _, _| this.send(Command::TogglePause)))
+            .on_action(cx.listener(|this, _: &SeekBack, _, _| {
+                this.send(Command::SeekBy(-SEEK_STEP));
+            }))
+            .on_action(cx.listener(|this, _: &SeekForward, _, _| {
+                this.send(Command::SeekBy(SEEK_STEP));
+            }))
+            .on_action(cx.listener(|this, _: &NextSubtitle, _, _| {
+                this.send(Command::NextSubtitle);
+            }))
+            .on_action(cx.listener(|this, _: &NextAudio, _, _| this.send(Command::NextAudio)))
+            .on_action(cx.listener(Self::toggle_stats))
+            .on_action(|_: &ToggleFullscreen, window, _| window.toggle_fullscreen())
             .on_action(|_: &Quit, _, cx| cx.quit())
             .size_full()
             .relative()
+            .bg(gpui::black())
             .children(video)
-            .child(
-                div()
-                    .id("rectangle")
-                    .occlude()
-                    .absolute()
-                    .left(px(40.))
-                    .right(px(40.))
-                    .bottom(px(40.))
-                    .p_4()
-                    .rounded_lg()
-                    .bg(rgba(0x1e3a8a99))
-                    .hover(|style| style.bg(rgba(0xb91c1c99)))
-                    .text_color(gpui::white())
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.clicks += 1;
-                        cx.notify();
-                    }))
-                    .child(format!("gpui rectangle, clicked {} times", self.clicks))
-                    .child(self.status()),
-            )
+            .children(error)
+            .children(self.show_stats.then(|| self.render_stats()))
+            .child(self.render_controls(cx))
+    }
+}
+
+/// Never includes the source, which can be a secret URL.
+fn error_text(state: &Snapshot) -> String {
+    let error = state.error.as_deref().unwrap_or_default();
+    match state.position {
+        Some(position) => format!("Playback failed at {}: {error}", format_time(position)),
+        None => format!("Playback failed: {error}"),
+    }
+}
+
+fn or_none(text: &str) -> &str {
+    if text.is_empty() { "none" } else { text }
+}
+
+/// `m:ss`, or `h:mm:ss` from one hour.
+fn format_time(seconds: f64) -> String {
+    let total = seconds.max(0.) as u64;
+    let (hours, minutes, seconds) = (total / 3600, total / 60 % 60, total % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
     }
 }
 
@@ -151,10 +370,27 @@ fn shut_down(playback: &SharedPlayback) {
     }
 }
 
-fn main() -> ExitCode {
+/// The source from the command line, or from standard input for `-`, which
+/// keeps a secret URL out of the process list.
+fn read_source() -> Option<String> {
     let mut args = std::env::args().skip(1);
     let (Some(source), None) = (args.next(), args.next()) else {
-        eprintln!("usage: gpui-mpv <file or URL>");
+        return None;
+    };
+    if source != "-" {
+        return Some(source);
+    }
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).ok()?;
+    let line = line.trim();
+    (!line.is_empty()).then(|| line.to_string())
+}
+
+fn main() -> ExitCode {
+    let Some(source) = read_source() else {
+        eprintln!(
+            "usage: gpui-mpv <file or URL>\n       gpui-mpv -   (reads it from standard input)"
+        );
         return ExitCode::FAILURE;
     };
     let player = match Player::new(source) {
@@ -182,11 +418,22 @@ fn main() -> ExitCode {
         })
         .detach();
         cx.on_window_closed(|cx, _| cx.quit()).detach();
-        cx.bind_keys([KeyBinding::new("q", Quit, None)]);
+        cx.bind_keys([
+            KeyBinding::new("space", TogglePause, None),
+            KeyBinding::new("left", SeekBack, None),
+            KeyBinding::new("right", SeekForward, None),
+            KeyBinding::new("f", ToggleFullscreen, None),
+            KeyBinding::new("s", NextSubtitle, None),
+            KeyBinding::new("a", NextAudio, None),
+            KeyBinding::new("i", ToggleStats, None),
+            KeyBinding::new("q", Quit, None),
+        ]);
 
         let bounds = Bounds::centered(None, size(px(1280.), px(720.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            // Video plays on while the window is unfocused, and so must the
+            // controls over it.
             inactive_frame_interval: None,
             ..Default::default()
         };
@@ -198,7 +445,7 @@ fn main() -> ExitCode {
                     Err(error) => eprintln!("video: {error:#}"),
                 }
             }
-            cx.new(|cx| Proof::new(playback.clone(), window, cx))
+            cx.new(|cx| PlayerView::new(playback.clone(), window, cx))
         });
         cx.spawn(async move |cx| {
             if let Err(error) = opened.await {
@@ -210,4 +457,18 @@ fn main() -> ExitCode {
         cx.activate(true);
     });
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_time;
+
+    #[test]
+    fn formats_times() {
+        assert_eq!(format_time(0.), "0:00");
+        assert_eq!(format_time(59.9), "0:59");
+        assert_eq!(format_time(61.), "1:01");
+        assert_eq!(format_time(3_725.), "1:02:05");
+        assert_eq!(format_time(-1.), "0:00");
+    }
 }

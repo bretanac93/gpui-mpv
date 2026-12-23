@@ -15,11 +15,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(250);
+const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(200);
 
 const OPTIONS: &[(&str, &str)] = &[
     ("vo", "libmpv"),
-    // Safe hardware decoders without copy-back are listed per OS below.
     ("hwdec", HWDEC),
     // The default of 50 ms makes the render call block until display time.
     ("video-timing-offset", "0"),
@@ -42,6 +41,7 @@ const OPTIONS: &[(&str, &str)] = &[
     ("config", "no"),
 ];
 
+/// Hardware decoders without copy-back.
 const HWDEC: &str = if cfg!(target_os = "macos") {
     "videotoolbox"
 } else if cfg!(target_os = "windows") {
@@ -51,19 +51,33 @@ const HWDEC: &str = if cfg!(target_os = "macos") {
 };
 
 /// What the UI knows about playback.
+///
+/// Text fields are empty while mpv has no value for them.
 #[derive(Clone, Default)]
 pub struct Snapshot {
-    pub hwdec: String,
+    /// Seconds. After an error, the last position that was known.
+    pub position: Option<f64>,
+    pub duration: Option<f64>,
+    pub paused: bool,
+    pub audio: String,
+    pub subtitle: String,
     pub codec: String,
     pub width: String,
     pub height: String,
+    pub hwdec: String,
+    pub fps: String,
     pub vo_drops: String,
     pub decoder_drops: String,
-    pub position: String,
+    pub mpv_version: String,
     pub error: Option<String>,
 }
 
-enum Command {
+pub enum Command {
+    TogglePause,
+    SeekBy(f64),
+    SeekTo(f64),
+    NextAudio,
+    NextSubtitle,
     Load,
     Quit,
 }
@@ -150,6 +164,10 @@ impl Player {
         }
     }
 
+    pub fn send(&self, command: Command) {
+        send(&self.core, &self.commands, command);
+    }
+
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.snapshot.lock().unwrap().clone()
     }
@@ -159,7 +177,7 @@ impl Player {
     /// The surface must have been shut down first: libmpv requires its render
     /// context to be freed before the core.
     pub fn shut_down(self, timeout: Duration) -> bool {
-        send(&self.core, &self.commands, Command::Quit);
+        self.send(Command::Quit);
         self.finished.recv_timeout(timeout).is_ok()
     }
 }
@@ -174,6 +192,7 @@ fn send(core: &Core, commands: &Sender<Command>, command: Command) {
 
 fn run(core: &Core, source: &CStr, commands: &Receiver<Command>, snapshot: &Mutex<Arc<Snapshot>>) {
     let mut error = None;
+    let mut position = None;
     let mut next_snapshot = Instant::now();
     loop {
         // SAFETY: This is the only thread that waits for events.
@@ -192,25 +211,41 @@ fn run(core: &Core, source: &CStr, commands: &Receiver<Command>, snapshot: &Mute
             _ => {}
         }
         while let Ok(command) = commands.try_recv() {
-            match command {
+            next_snapshot = Instant::now();
+            let result = match command {
+                Command::TogglePause => core.command(&[c"cycle", c"pause"]),
+                Command::SeekBy(seconds) => core.seek(seconds, c"relative+exact"),
+                Command::SeekTo(seconds) => core.seek(seconds, c"absolute+exact"),
+                Command::NextAudio => core.command(&[c"cycle", c"audio"]),
+                Command::NextSubtitle => core.command(&[c"cycle", c"sub"]),
                 Command::Load => {
-                    if let Err(e) = core.command(&[c"loadfile", source]) {
-                        error = Some(e.to_string());
-                    }
+                    let result = core.command(&[c"loadfile", source]);
+                    error = result.as_ref().err().map(ToString::to_string);
+                    result
                 }
                 Command::Quit => return,
+            };
+            if let Err(e) = result {
+                eprintln!("mpv refused a command: {e}");
             }
         }
-        if event.event_id == ffi::EVENT_NONE && Instant::now() >= next_snapshot {
+        if Instant::now() >= next_snapshot {
             next_snapshot = Instant::now() + SNAPSHOT_INTERVAL;
+            position = core.number(c"time-pos").or(position);
             let current = Arc::new(Snapshot {
+                position,
+                duration: core.number(c"duration"),
+                paused: core.property(c"pause") == "yes",
+                audio: core.track("audio"),
+                subtitle: core.track("sub"),
                 hwdec: core.property(c"hwdec-current"),
                 codec: core.property(c"video-format"),
                 width: core.property(c"width"),
                 height: core.property(c"height"),
                 vo_drops: core.property(c"frame-drop-count"),
                 decoder_drops: core.property(c"decoder-frame-drop-count"),
-                position: core.property(c"time-pos"),
+                fps: core.property(c"container-fps"),
+                mpv_version: core.property(c"mpv-version"),
                 error: error.clone(),
             });
             *snapshot.lock().unwrap() = current;
@@ -238,6 +273,26 @@ impl Core {
             .check(unsafe { (self.api.command)(self.handle, args.as_mut_ptr()) })
     }
 
+    fn seek(&self, seconds: f64, mode: &CStr) -> Result<()> {
+        let seconds = CString::new(format!("{seconds:.3}"))?;
+        self.command(&[c"seek", &seconds, mode])
+    }
+
+    fn number(&self, name: &CStr) -> Option<f64> {
+        self.property(name).parse().ok()
+    }
+
+    /// Describes the selected track of a kind, such as `2 spa High tone`.
+    fn track(&self, kind: &str) -> String {
+        ["id", "lang", "title"]
+            .iter()
+            .filter_map(|field| CString::new(format!("current-tracks/{kind}/{field}")).ok())
+            .map(|name| self.property(&name))
+            .filter(|value| !value.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     /// The property as text, or an empty string while it has no value.
     fn property(&self, name: &CStr) -> String {
         // SAFETY: The handle is live and the name outlives the call.
@@ -252,5 +307,49 @@ impl Core {
         // SAFETY: The string came from libmpv and is freed once.
         unsafe { (self.api.free)(value.cast()) };
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Polls the snapshot until `done` holds, for up to five seconds.
+    fn wait_for(player: &Player, what: &str, done: impl Fn(&Snapshot) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done(&player.snapshot()) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Runs without a surface, so mpv plays the audio and shows no video.
+    #[test]
+    #[ignore = "needs libmpv and scripts/make-test-media.sh"]
+    fn commands_change_playback() {
+        let player = Player::new("media/tracks-1080p60.mkv".into()).unwrap();
+        player.starter().start();
+        wait_for(&player, "playback", |s| s.position > Some(0.2));
+        assert!(player.snapshot().audio.starts_with("1 eng"));
+
+        player.send(Command::TogglePause);
+        wait_for(&player, "pause", |s| s.paused);
+        player.send(Command::SeekTo(20.));
+        wait_for(&player, "an absolute seek", |s| {
+            s.position.is_some_and(|p| (p - 20.).abs() < 0.1)
+        });
+        player.send(Command::SeekBy(-10.));
+        wait_for(&player, "a relative seek", |s| {
+            s.position.is_some_and(|p| (p - 10.).abs() < 0.1)
+        });
+        player.send(Command::NextAudio);
+        wait_for(&player, "the next audio track", |s| {
+            s.audio.starts_with("2 spa")
+        });
+        let before = player.snapshot().subtitle.clone();
+        player.send(Command::NextSubtitle);
+        wait_for(&player, "the next subtitle", |s| s.subtitle != before);
+
+        assert!(player.shut_down(Duration::from_secs(3)));
     }
 }
