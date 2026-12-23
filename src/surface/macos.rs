@@ -392,17 +392,6 @@ impl VideoView {
     }
 }
 
-/// Uses gpui's borderless fullscreen. During the animation of the native one,
-/// Core Animation asks for no new frames for about a third of a second.
-pub fn toggle_fullscreen(window: &Window) {
-    if window.is_fullscreen() && !window.is_simple_fullscreen() {
-        // Entered with the window's green button.
-        window.toggle_fullscreen();
-    } else {
-        window.toggle_simple_fullscreen();
-    }
-}
-
 /// A layer that the render thread may display.
 struct SharedLayer(Retained<VideoLayer>);
 

@@ -319,7 +319,7 @@ impl Render for PlayerView {
             }))
             .on_action(cx.listener(|this, _: &NextAudio, _, _| this.send(Command::NextAudio)))
             .on_action(cx.listener(Self::toggle_stats))
-            .on_action(|_: &ToggleFullscreen, window, _| surface::toggle_fullscreen(window))
+            .on_action(|_: &ToggleFullscreen, window, _| window.toggle_fullscreen())
             .on_action(|_: &Quit, _, cx| cx.quit())
             .size_full()
             .relative()
@@ -351,16 +351,23 @@ async fn stress_test(
     let report =
         |view: &WeakEntity<PlayerView>, cx: &mut AsyncWindowContext, name, before: Stats| {
             view.update_in(cx, |view, window, _| {
-            let after = view.with_surface(Surface::stats).unwrap_or_default();
-            eprintln!(
-                "{name}: {} drawn, {} skipped, longest gap {} ms, slowest frame {} ms, window {}",
-                after.drawn - before.drawn,
-                after.skipped - before.skipped,
-                after.longest_gap.as_millis(),
-                after.slowest_frame.as_millis(),
-                if window.is_window_active() { "focused" } else { "unfocused" },
-            );
-        })
+                let after = view.with_surface(Surface::stats).unwrap_or_default();
+                eprintln!(
+                    "{name}: {} drawn, {} skipped, longest gap {} ms, slowest frame {} ms, \
+                 window {} by {}, {}",
+                    after.drawn - before.drawn,
+                    after.skipped - before.skipped,
+                    after.longest_gap.as_millis(),
+                    after.slowest_frame.as_millis(),
+                    window.bounds().size.width,
+                    window.bounds().size.height,
+                    if window.is_window_active() {
+                        "focused"
+                    } else {
+                        "unfocused"
+                    },
+                );
+            })
         };
 
     wait(cx, 4_000).await;
@@ -374,7 +381,7 @@ async fn stress_test(
 
     let before = start(&view, cx)?;
     for _ in 0..2 {
-        cx.update(|window, _| surface::toggle_fullscreen(window))?;
+        cx.update(|window, _| window.toggle_fullscreen())?;
         wait(cx, 2_500).await;
     }
     report(&view, cx, "fullscreen", before)
