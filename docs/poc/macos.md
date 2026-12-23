@@ -1,7 +1,7 @@
 # macOS findings
 
-Status: route A (OpenGL) is measured. Route B (`gpu-next` through MoltenVK) has
-not been tried.
+Status: route A (OpenGL) works, with one limit: native fullscreen misses its
+target. Route B (`gpu-next` through MoltenVK) has not been tried.
 
 ## Setup
 
@@ -40,9 +40,9 @@ HDR state was not recorded.
 | 3 | Controls over the video | Pass, seen |
 | 4 | 10 resizes in 6 s at 4K60 | Pass, measured: longest gap 29 to 38 ms, focused and unfocused. Resizing by hand also looked right |
 | 5 | Fullscreen on and off | **Fail**, measured: 316 to 344 ms without a new frame each way. It looked fine by eye, and audio and video stay in sync |
-| 6 | Display scaling | Not confirmed on the 2x display |
+| 6 | Display scaling | Pass, seen: sharp on the 1x and 2x displays. macOS has no fractional window scale to test |
 | 7 | Seek, audio and subtitle switching | Pass, seen, and covered by an automated test |
-| 8 | HTTPS URL that redirects | Partly: HTTPS playback and an HTTP redirect each work. Seeking over HTTPS is not confirmed |
+| 8 | HTTPS URL that redirects | Pass in parts: HTTPS playback and seeking, seen; an HTTP redirect, measured. The HTTPS URL that was tried did not redirect |
 | 9 | Quitting during playback | Pass for closing the window and for `SIGINT`: clean every time |
 | 10 | Load at 4K60 | Measured: 46 to 53% of one CPU core, 430 MB resident, 29 to 41% GPU for the whole system |
 
