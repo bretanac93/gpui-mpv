@@ -22,6 +22,7 @@ pub const RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
 pub const RENDER_PARAM_OPENGL_FBO: c_int = 3;
 pub const RENDER_PARAM_FLIP_Y: c_int = 4;
 pub const RENDER_PARAM_DEPTH: c_int = 5;
+pub const RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
 pub const RENDER_PARAM_SKIP_RENDERING: c_int = 13;
 
 pub const RENDER_UPDATE_FRAME: u64 = 1;

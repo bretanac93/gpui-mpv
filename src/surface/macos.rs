@@ -94,8 +94,8 @@ struct Renderer {
     context: *mut c_void,
     /// Null before the render thread creates it and after it frees it.
     mpv: AtomicPtr<RenderContext>,
-    /// Set when mpv has a new frame, and cleared by drawing it.
-    frame_pending: AtomicBool,
+    /// The render thread drew a new frame and has yet to tell mpv it is shown.
+    swap_due: AtomicBool,
     timing: Mutex<Timing>,
 }
 
@@ -128,7 +128,7 @@ impl Renderer {
             pixel_format,
             context,
             mpv: AtomicPtr::new(ptr::null_mut()),
-            frame_pending: AtomicBool::new(false),
+            swap_due: AtomicBool::new(false),
             timing: Mutex::default(),
         })
     }
@@ -166,37 +166,84 @@ impl Renderer {
             h: viewport[3],
             internal_format: 0,
         };
+        let on_main_thread = MainThreadMarker::new().is_some();
         let (mut flip, mut depth) = (1, DEPTH);
+        // The main thread must not wait for the frame's display time.
+        let mut block = c_int::from(!on_main_thread);
         let mut params = [
             RenderParam::new(ffi::RENDER_PARAM_OPENGL_FBO, &mut target),
             RenderParam::new(ffi::RENDER_PARAM_FLIP_Y, &mut flip),
             RenderParam::new(ffi::RENDER_PARAM_DEPTH, &mut depth),
+            RenderParam::new(ffi::RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &mut block),
             RenderParam::END,
         ];
-        if self.frame_pending.swap(false, Ordering::AcqRel) {
-            self.timing.lock().unwrap().frame_drawn();
-        }
         // SAFETY: The context lock keeps `mpv` alive, and the parameters
         // outlive the call.
-        unsafe { (self.core.api.render_context_render)(mpv, params.as_mut_ptr()) };
-    }
-
-    /// Takes a frame that Core Animation did not ask for, such as while the
-    /// window is hidden, so that mpv keeps time and doesn't count it as dropped.
-    fn skip_pending_frame(&self) {
-        if !self.frame_pending.swap(false, Ordering::AcqRel) {
+        let is_new = unsafe {
+            let is_new = self.has_new_frame(mpv);
+            (self.core.api.render_context_render)(mpv, params.as_mut_ptr());
+            is_new
+        };
+        if !is_new {
             return;
         }
-        self.timing.lock().unwrap().stats.skipped += 1;
-        let mpv = self.mpv.load(Ordering::Acquire);
-        let mut skip = 1;
-        let mut params = [
-            RenderParam::new(ffi::RENDER_PARAM_SKIP_RENDERING, &mut skip),
-            RenderParam::END,
-        ];
-        // SAFETY: Only the render thread frees `mpv`, and this runs on it.
-        self.with_context(|| unsafe {
-            (self.core.api.render_context_render)(mpv, params.as_mut_ptr())
+        self.timing.lock().unwrap().frame_drawn();
+        if on_main_thread {
+            // A resize took this frame before the render thread could. mpv
+            // holds the next one back for up to 200 ms unless it hears of it.
+            // SAFETY: As above.
+            unsafe { (self.core.api.render_context_report_swap)(mpv) };
+        } else {
+            self.swap_due.store(true, Ordering::Release);
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `mpv` must be live, and the context locked and current.
+    unsafe fn has_new_frame(&self, mpv: *mut RenderContext) -> bool {
+        // SAFETY: The caller upholds the requirements.
+        let flags = unsafe { (self.core.api.render_context_update)(mpv) };
+        flags & ffi::RENDER_UPDATE_FRAME != 0
+    }
+
+    /// Shows mpv's new frame, if it has one. Only for the render thread, which
+    /// is the only one to free `mpv`.
+    fn present(&self, layer: &VideoLayer, mpv: *mut RenderContext) {
+        // SAFETY: `mpv` is live, and `with_context` locks the context.
+        if !self.with_context(|| unsafe { self.has_new_frame(mpv) }) {
+            return;
+        }
+        let started = Instant::now();
+        autoreleasepool(|_| {
+            layer.display();
+            // This thread has no run loop to commit the change for it.
+            CATransaction::flush();
+        });
+        {
+            let stats = &mut self.timing.lock().unwrap().stats;
+            stats.slowest_frame = stats.slowest_frame.max(started.elapsed());
+        }
+        self.with_context(|| {
+            // SAFETY: As above.
+            unsafe {
+                if !self.swap_due.swap(false, Ordering::AcqRel) {
+                    // Either a resize took the frame and reported it, or Core
+                    // Animation did not ask for it, as while the window is hidden.
+                    if !self.has_new_frame(mpv) {
+                        return;
+                    }
+                    // Taking it anyway keeps mpv on time.
+                    let mut skip = 1;
+                    let mut params = [
+                        RenderParam::new(ffi::RENDER_PARAM_SKIP_RENDERING, &mut skip),
+                        RenderParam::END,
+                    ];
+                    (self.core.api.render_context_render)(mpv, params.as_mut_ptr());
+                    self.timing.lock().unwrap().stats.skipped += 1;
+                }
+                (self.core.api.render_context_report_swap)(mpv);
+            }
         });
     }
 
@@ -457,25 +504,7 @@ fn render(
         if stopping.load(Ordering::Acquire) {
             break;
         }
-        // SAFETY: Only this thread frees `mpv`, below.
-        let flags = renderer.with_context(|| unsafe { (api.render_context_update)(mpv) });
-        if flags & ffi::RENDER_UPDATE_FRAME == 0 {
-            continue;
-        }
-        renderer.frame_pending.store(true, Ordering::Release);
-        let started = Instant::now();
-        autoreleasepool(|_| {
-            layer.0.display();
-            // This thread has no run loop to commit the change for it.
-            CATransaction::flush();
-        });
-        {
-            let stats = &mut renderer.timing.lock().unwrap().stats;
-            stats.slowest_frame = stats.slowest_frame.max(started.elapsed());
-        }
-        renderer.skip_pending_frame();
-        // SAFETY: As above.
-        renderer.with_context(|| unsafe { (api.render_context_report_swap)(mpv) });
+        renderer.present(&layer.0, mpv);
     }
 
     renderer.with_context(|| {

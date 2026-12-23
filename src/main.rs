@@ -5,9 +5,9 @@ mod player;
 mod surface;
 
 use gpui::{
-    App, Bounds, Context, FocusHandle, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Task, Window, WindowBounds, WindowOptions, actions, canvas, div,
-    prelude::*, px, relative, rgba, size,
+    App, AsyncWindowContext, Bounds, Context, FocusHandle, KeyBinding, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Task, WeakEntity, Window, WindowBounds, WindowOptions,
+    actions, canvas, div, prelude::*, px, relative, rgba, size,
 };
 use player::{Command, Player, Snapshot};
 use std::{
@@ -20,7 +20,7 @@ use std::{
     },
     time::Duration,
 };
-use surface::Surface;
+use surface::{Stats, Surface};
 
 actions!(
     player,
@@ -60,6 +60,7 @@ struct PlayerView {
     /// The position being dragged to, as a fraction of the duration.
     dragging: Option<f64>,
     _refresh: Task<()>,
+    _stress_test: Option<Task<()>>,
 }
 
 impl PlayerView {
@@ -78,6 +79,11 @@ impl PlayerView {
                 }
             }
         });
+        let stress_test = std::env::var_os("GPUI_MPV_STRESS_TEST").map(|_| {
+            cx.spawn_in(window, async move |this, cx| {
+                stress_test(this, cx).await.ok();
+            })
+        });
         Self {
             playback,
             state: Arc::default(),
@@ -86,6 +92,7 @@ impl PlayerView {
             seek_bar: Rc::default(),
             dragging: None,
             _refresh: refresh,
+            _stress_test: stress_test,
         }
     }
 
@@ -113,13 +120,15 @@ impl PlayerView {
 
     fn toggle_stats(&mut self, _: &ToggleStats, _: &mut Window, cx: &mut Context<Self>) {
         self.show_stats = !self.show_stats;
-        if self.show_stats
-            && let Some(playback) = self.playback.borrow().as_ref()
-            && let Some(surface) = &playback.surface
-        {
-            surface.reset_timing();
+        if self.show_stats {
+            self.with_surface(Surface::reset_timing);
         }
         cx.notify();
+    }
+
+    fn with_surface<R>(&self, body: impl FnOnce(&Surface) -> R) -> Option<R> {
+        let playback = self.playback.borrow();
+        playback.as_ref()?.surface.as_ref().map(body)
     }
 
     fn drag_to(&mut self, x: Pixels, cx: &mut Context<Self>) {
@@ -246,12 +255,7 @@ impl PlayerView {
 
     fn render_stats(&self) -> impl IntoElement + use<> {
         let state = &self.state;
-        let surface = self
-            .playback
-            .borrow()
-            .as_ref()
-            .and_then(|playback| playback.surface.as_ref().map(Surface::stats))
-            .unwrap_or_default();
+        let surface = self.with_surface(Surface::stats).unwrap_or_default();
         div()
             .absolute()
             .top(px(24.))
@@ -286,12 +290,7 @@ impl PlayerView {
 
 impl Render for PlayerView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let video = self
-            .playback
-            .borrow()
-            .as_ref()
-            .and_then(|playback| playback.surface.as_ref())
-            .map(Surface::element);
+        let video = self.with_surface(Surface::element);
         let error = self.state.error.is_some().then(|| {
             div()
                 .absolute()
@@ -328,6 +327,55 @@ impl Render for PlayerView {
     }
 }
 
+/// Resizes the window ten times in six seconds, then goes fullscreen and back,
+/// and prints how frames were presented during each. The same on every OS.
+async fn stress_test(
+    view: WeakEntity<PlayerView>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<()> {
+    let wait =
+        |cx: &AsyncWindowContext, ms| cx.background_executor().timer(Duration::from_millis(ms));
+    let start = |view: &WeakEntity<PlayerView>, cx: &mut AsyncWindowContext| {
+        view.update(cx, |view, _| {
+            view.with_surface(|surface| {
+                surface.reset_timing();
+                surface.stats()
+            })
+            .unwrap_or_default()
+        })
+    };
+    let report =
+        |view: &WeakEntity<PlayerView>, cx: &mut AsyncWindowContext, name, before: Stats| {
+            view.update_in(cx, |view, window, _| {
+            let after = view.with_surface(Surface::stats).unwrap_or_default();
+            eprintln!(
+                "{name}: {} drawn, {} skipped, longest gap {} ms, slowest frame {} ms, window {}",
+                after.drawn - before.drawn,
+                after.skipped - before.skipped,
+                after.longest_gap.as_millis(),
+                after.slowest_frame.as_millis(),
+                if window.is_window_active() { "focused" } else { "unfocused" },
+            );
+        })
+        };
+
+    wait(cx, 4_000).await;
+    let before = start(&view, cx)?;
+    for step in 0..10 {
+        let shrink = if step % 2 == 0 { 300. } else { 0. };
+        cx.update(|window, _| window.resize(size(px(1280. - shrink), px(720. - shrink / 2.))))?;
+        wait(cx, 600).await;
+    }
+    report(&view, cx, "resize", before)?;
+
+    let before = start(&view, cx)?;
+    for _ in 0..2 {
+        cx.update(|window, _| window.toggle_fullscreen())?;
+        wait(cx, 2_500).await;
+    }
+    report(&view, cx, "fullscreen", before)
+}
+
 /// Never includes the source, which can be a secret URL.
 fn error_text(state: &Snapshot) -> String {
     let error = state.error.as_deref().unwrap_or_default();
@@ -356,6 +404,14 @@ fn shut_down(playback: &SharedPlayback) {
     let Some(playback) = playback.borrow_mut().take() else {
         return;
     };
+    let state = playback.player.snapshot();
+    eprintln!(
+        "mpv: hwdec {}, dropped {} vo and {} decoder, at {:.1} s",
+        or_none(&state.hwdec),
+        or_none(&state.vo_drops),
+        or_none(&state.decoder_drops),
+        state.position.unwrap_or(0.),
+    );
     // mpv requires its render context to be freed before the core.
     if let Some(surface) = playback.surface
         && !surface.shut_down(SHUTDOWN_TIMEOUT)
