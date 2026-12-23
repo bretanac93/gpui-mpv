@@ -1,0 +1,7 @@
+# Use Apple's toolchain even when another one, such as Nix's, is first on PATH.
+# Others may not find the SDK's libraries.
+[target.aarch64-apple-darwin]
+linker = "/usr/bin/cc"
+
+[target.x86_64-apple-darwin]
+linker = "/usr/bin/cc"

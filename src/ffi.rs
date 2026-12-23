@@ -1,0 +1,201 @@
+//! The part of libmpv's C API that the PoC uses, loaded at runtime.
+//!
+//! Loading instead of linking means that a missing or too old libmpv gives a
+//! clear message. A linked one would stop the process before `main`.
+//! Definitions follow `mpv/client.h`, `mpv/render.h` and `mpv/render_gl.h`.
+
+use anyhow::{Result, anyhow, bail};
+use std::ffi::{CStr, c_char, c_double, c_int, c_ulong, c_void};
+
+/// Client API 2.6, which is mpv 0.42.
+const MINIMUM_API: (c_ulong, c_ulong) = (2, 6);
+
+pub const EVENT_NONE: c_int = 0;
+pub const EVENT_SHUTDOWN: c_int = 1;
+pub const EVENT_END_FILE: c_int = 7;
+pub const EVENT_FILE_LOADED: c_int = 8;
+
+pub const END_FILE_REASON_ERROR: c_int = 4;
+
+pub const RENDER_PARAM_INVALID: c_int = 0;
+pub const RENDER_PARAM_API_TYPE: c_int = 1;
+pub const RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
+pub const RENDER_PARAM_OPENGL_FBO: c_int = 3;
+pub const RENDER_PARAM_FLIP_Y: c_int = 4;
+pub const RENDER_PARAM_DEPTH: c_int = 5;
+pub const RENDER_PARAM_SKIP_RENDERING: c_int = 13;
+
+pub const RENDER_UPDATE_FRAME: u64 = 1;
+
+/// An opaque `mpv_handle`.
+#[repr(C)]
+pub struct Handle {
+    _opaque: [u8; 0],
+}
+
+/// An opaque `mpv_render_context`.
+#[repr(C)]
+pub struct RenderContext {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub struct Event {
+    pub event_id: c_int,
+    pub error: c_int,
+    pub reply_userdata: u64,
+    pub data: *mut c_void,
+}
+
+/// The leading fields of `mpv_event_end_file`. Only ever read through a pointer.
+#[repr(C)]
+pub struct EventEndFile {
+    pub reason: c_int,
+    pub error: c_int,
+}
+
+#[repr(C)]
+pub struct RenderParam {
+    pub kind: c_int,
+    pub data: *mut c_void,
+}
+
+impl RenderParam {
+    pub const END: Self = Self {
+        kind: RENDER_PARAM_INVALID,
+        data: std::ptr::null_mut(),
+    };
+
+    pub fn new<T>(kind: c_int, data: &mut T) -> Self {
+        Self {
+            kind,
+            data: std::ptr::from_mut(data).cast(),
+        }
+    }
+}
+
+#[repr(C)]
+pub struct OpenGlInitParams {
+    pub get_proc_address: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+    pub get_proc_address_ctx: *mut c_void,
+}
+
+#[repr(C)]
+pub struct OpenGlFbo {
+    pub fbo: c_int,
+    pub w: c_int,
+    pub h: c_int,
+    pub internal_format: c_int,
+}
+
+/// Declares the function table and the loader that fills it.
+macro_rules! api {
+    ($($field:ident = $symbol:literal: fn($($arg:ty),*) $(-> $ret:ty)?;)*) => {
+        /// libmpv's functions. The library stays loaded for as long as this lives.
+        pub struct Api {
+            $(pub $field: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*
+            _library: libloading::Library,
+        }
+
+        impl Api {
+            fn from_library(library: libloading::Library) -> Result<Self> {
+                Ok(Self {
+                    $($field: {
+                        // SAFETY: The signature matches the declaration in
+                        // libmpv's headers, and `_library` keeps it loaded.
+                        let symbol = unsafe { library.get(concat!($symbol, "\0").as_bytes()) };
+                        *symbol.map_err(|_| anyhow!("libmpv has no {}; it may be too old", $symbol))?
+                    },)*
+                    _library: library,
+                })
+            }
+        }
+    };
+}
+
+api! {
+    client_api_version = "mpv_client_api_version": fn() -> c_ulong;
+    error_string = "mpv_error_string": fn(c_int) -> *const c_char;
+    free = "mpv_free": fn(*mut c_void);
+    create = "mpv_create": fn() -> *mut Handle;
+    initialize = "mpv_initialize": fn(*mut Handle) -> c_int;
+    terminate_destroy = "mpv_terminate_destroy": fn(*mut Handle);
+    set_option_string = "mpv_set_option_string":
+        fn(*mut Handle, *const c_char, *const c_char) -> c_int;
+    command = "mpv_command": fn(*mut Handle, *mut *const c_char) -> c_int;
+    get_property_string = "mpv_get_property_string":
+        fn(*mut Handle, *const c_char) -> *mut c_char;
+    wait_event = "mpv_wait_event": fn(*mut Handle, c_double) -> *mut Event;
+    wakeup = "mpv_wakeup": fn(*mut Handle);
+    render_context_create = "mpv_render_context_create":
+        fn(*mut *mut RenderContext, *mut Handle, *mut RenderParam) -> c_int;
+    render_context_set_update_callback = "mpv_render_context_set_update_callback":
+        fn(*mut RenderContext, Option<unsafe extern "C" fn(*mut c_void)>, *mut c_void);
+    render_context_update = "mpv_render_context_update": fn(*mut RenderContext) -> u64;
+    render_context_render = "mpv_render_context_render":
+        fn(*mut RenderContext, *mut RenderParam) -> c_int;
+    render_context_report_swap = "mpv_render_context_report_swap": fn(*mut RenderContext);
+    render_context_free = "mpv_render_context_free": fn(*mut RenderContext);
+}
+
+impl Api {
+    /// Loads libmpv from `GPUI_MPV_LIBMPV`, or from the usual places.
+    pub fn load() -> Result<Self> {
+        let candidates = match std::env::var("GPUI_MPV_LIBMPV") {
+            Ok(path) => vec![path],
+            Err(_) => default_names().iter().map(ToString::to_string).collect(),
+        };
+        let library = candidates
+            .iter()
+            // SAFETY: libmpv and its dependencies have no load-time code that
+            // needs anything from this process.
+            .find_map(|name| unsafe { libloading::Library::new(name) }.ok())
+            .ok_or_else(|| {
+                anyhow!(
+                    "libmpv was not found (tried {}). Install mpv 0.42 or later, \
+                     or set GPUI_MPV_LIBMPV to the library's path.",
+                    candidates.join(", ")
+                )
+            })?;
+        let api = Self::from_library(library)?;
+
+        // SAFETY: The function takes no arguments and is always safe to call.
+        let version = unsafe { (api.client_api_version)() };
+        let found = (version >> 16, version & 0xffff);
+        if found.0 != MINIMUM_API.0 || found.1 < MINIMUM_API.1 {
+            bail!(
+                "libmpv has client API {}.{}, but {}.{} or a later {}.x is needed (mpv 0.42)",
+                found.0,
+                found.1,
+                MINIMUM_API.0,
+                MINIMUM_API.1,
+                MINIMUM_API.0,
+            );
+        }
+        Ok(api)
+    }
+
+    /// Turns a libmpv status code into a result. The text never holds a URL.
+    pub fn check(&self, status: c_int) -> Result<()> {
+        if status >= 0 {
+            return Ok(());
+        }
+        // SAFETY: libmpv returns a static string for every code, known or not.
+        let text = unsafe { CStr::from_ptr((self.error_string)(status)) };
+        Err(anyhow!("{}", text.to_string_lossy()))
+    }
+}
+
+fn default_names() -> &'static [&'static str] {
+    if cfg!(target_os = "macos") {
+        &[
+            "libmpv.2.dylib",
+            "/opt/homebrew/lib/libmpv.2.dylib",
+            "/usr/local/lib/libmpv.2.dylib",
+        ]
+    } else if cfg!(target_os = "windows") {
+        &["libmpv-2.dll"]
+    } else {
+        &["libmpv.so.2"]
+    }
+}

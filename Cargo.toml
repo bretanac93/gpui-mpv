@@ -1,0 +1,22 @@
+[package]
+name = "gpui-mpv"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Proof of concept: mpv video below gpui controls"
+publish = false
+
+[dependencies]
+anyhow = "1"
+ctrlc = { version = "3", features = ["termination"] }
+gpui = "0.3.0"
+# `runtime_shaders` avoids needing Xcode's separately installed Metal toolchain.
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
+libloading = "0.9"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", features = ["NSResponder", "NSView", "NSWindow", "objc2-quartz-core"] }
+objc2-foundation = { version = "0.3.2", features = ["NSGeometry", "NSString"] }
+objc2-quartz-core = { version = "0.3.2", features = ["CALayer", "CAOpenGLLayer", "CATransaction"] }

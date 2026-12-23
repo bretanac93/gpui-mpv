@@ -1,0 +1,466 @@
+//! macOS: mpv's OpenGL render API into a `CAOpenGLLayer`, hosted by an `NSView`
+//! that gpui's `NativeView` keeps beneath its own content.
+//!
+//! Core Animation owns the drawing: it calls the layer back with an OpenGL
+//! context and a framebuffer of the right size. That happens on the render
+//! thread for each video frame, and on the main thread when the layer changes
+//! size, so that the new size and its first frame reach the screen together.
+//!
+//! The OpenGL context's lock guards every `mpv_render_*` call. Core Animation
+//! already holds it during a callback, so a second lock could only deadlock.
+
+// Apple deprecated OpenGL. It is the only render API mpv has on macOS.
+#![allow(deprecated)]
+
+use crate::{
+    ffi::{self, OpenGlFbo, OpenGlInitParams, RenderContext, RenderParam},
+    player::{Core, Starter},
+};
+use anyhow::{Context as _, Result, bail};
+use gpui::{App, IntoElement, NativeView, Window};
+use objc2::{
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    rc::{Retained, autoreleasepool},
+};
+use objc2_app_kit::NSView;
+use objc2_foundation::NSRect;
+use objc2_quartz_core::{CAOpenGLLayer, CATransaction};
+use std::{
+    ffi::{c_char, c_int, c_void},
+    ptr::{self, NonNull},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
+    thread,
+    time::Duration,
+};
+
+#[link(name = "OpenGL", kind = "framework")]
+unsafe extern "C" {
+    fn CGLChoosePixelFormat(
+        attributes: *const c_int,
+        format: *mut *mut c_void,
+        count: *mut c_int,
+    ) -> c_int;
+    fn CGLRetainPixelFormat(format: *mut c_void) -> *mut c_void;
+    fn CGLReleasePixelFormat(format: *mut c_void);
+    fn CGLCreateContext(
+        format: *mut c_void,
+        share: *mut c_void,
+        context: *mut *mut c_void,
+    ) -> c_int;
+    fn CGLRetainContext(context: *mut c_void) -> *mut c_void;
+    fn CGLReleaseContext(context: *mut c_void);
+    fn CGLSetCurrentContext(context: *mut c_void) -> c_int;
+    fn CGLLockContext(context: *mut c_void) -> c_int;
+    fn CGLUnlockContext(context: *mut c_void) -> c_int;
+    fn glGetIntegerv(name: u32, values: *mut c_int);
+}
+
+const GL_VIEWPORT: u32 = 0x0BA2;
+const GL_DRAW_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
+
+/// `kCGLPFA*` attributes: OpenGL 3.2 core, accelerated, double-buffered.
+const PIXEL_FORMAT: &[c_int] = &[99, 0x3200, 73, 5, 0];
+/// Bits per channel of the layer's buffers. HDR would need a float format.
+const DEPTH: c_int = 8;
+
+/// The OpenGL context, and mpv's render context inside it.
+struct Renderer {
+    core: Arc<Core>,
+    pixel_format: *mut c_void,
+    context: *mut c_void,
+    /// Null before the render thread creates it and after it frees it.
+    mpv: AtomicPtr<RenderContext>,
+    /// Set when mpv has a new frame, and cleared by drawing it.
+    frame_pending: AtomicBool,
+    /// New frames drawn, and new frames that Core Animation never asked for.
+    /// mpv counts neither kind as dropped, so its own counters aren't enough.
+    drawn: AtomicU64,
+    skipped: AtomicU64,
+}
+
+// SAFETY: The context is only used while its lock is held, and the other
+// fields are immutable or atomic.
+unsafe impl Send for Renderer {}
+// SAFETY: As above.
+unsafe impl Sync for Renderer {}
+
+impl Renderer {
+    fn new(core: Arc<Core>) -> Result<Self> {
+        let mut pixel_format = ptr::null_mut();
+        let mut context = ptr::null_mut();
+        let mut count = 0;
+        // SAFETY: The attributes are zero-terminated and the results are
+        // written to live locals. The context retains its pixel format.
+        unsafe {
+            CGLChoosePixelFormat(PIXEL_FORMAT.as_ptr(), &mut pixel_format, &mut count);
+            if pixel_format.is_null() {
+                bail!("macOS has no accelerated OpenGL 3.2 pixel format");
+            }
+            CGLCreateContext(pixel_format, ptr::null_mut(), &mut context);
+            if context.is_null() {
+                CGLReleasePixelFormat(pixel_format);
+                bail!("macOS could not create an OpenGL context");
+            }
+        }
+        Ok(Self {
+            core,
+            pixel_format,
+            context,
+            mpv: AtomicPtr::new(ptr::null_mut()),
+            frame_pending: AtomicBool::new(false),
+            drawn: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
+        })
+    }
+
+    /// Runs `body` with the OpenGL context locked and current.
+    fn with_context<R>(&self, body: impl FnOnce() -> R) -> R {
+        // SAFETY: The context lives as long as `self`.
+        unsafe {
+            CGLLockContext(self.context);
+            CGLSetCurrentContext(self.context);
+        }
+        let result = body();
+        // SAFETY: Locked above, on this thread.
+        unsafe { CGLUnlockContext(self.context) };
+        result
+    }
+
+    /// Draws the current frame into the bound framebuffer. The context must be
+    /// locked and current.
+    fn draw(&self) {
+        let mpv = self.mpv.load(Ordering::Acquire);
+        if mpv.is_null() {
+            return;
+        }
+        let mut viewport = [0; 4];
+        let mut framebuffer = 0;
+        // SAFETY: A context is current, and both queries fit their buffers.
+        unsafe {
+            glGetIntegerv(GL_VIEWPORT, viewport.as_mut_ptr());
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &mut framebuffer);
+        }
+        let mut target = OpenGlFbo {
+            fbo: framebuffer,
+            w: viewport[2],
+            h: viewport[3],
+            internal_format: 0,
+        };
+        let (mut flip, mut depth) = (1, DEPTH);
+        let mut params = [
+            RenderParam::new(ffi::RENDER_PARAM_OPENGL_FBO, &mut target),
+            RenderParam::new(ffi::RENDER_PARAM_FLIP_Y, &mut flip),
+            RenderParam::new(ffi::RENDER_PARAM_DEPTH, &mut depth),
+            RenderParam::END,
+        ];
+        if self.frame_pending.swap(false, Ordering::AcqRel) {
+            self.drawn.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: The context lock keeps `mpv` alive, and the parameters
+        // outlive the call.
+        unsafe { (self.core.api.render_context_render)(mpv, params.as_mut_ptr()) };
+    }
+
+    /// Takes a frame that Core Animation did not ask for, such as while the
+    /// window is hidden, so that mpv keeps time and doesn't count it as dropped.
+    fn skip_pending_frame(&self) {
+        if !self.frame_pending.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        self.skipped.fetch_add(1, Ordering::Relaxed);
+        let mpv = self.mpv.load(Ordering::Acquire);
+        let mut skip = 1;
+        let mut params = [
+            RenderParam::new(ffi::RENDER_PARAM_SKIP_RENDERING, &mut skip),
+            RenderParam::END,
+        ];
+        // SAFETY: Only the render thread frees `mpv`, and this runs on it.
+        self.with_context(|| unsafe {
+            (self.core.api.render_context_render)(mpv, params.as_mut_ptr())
+        });
+    }
+
+    fn create_mpv_context(&self) -> Result<*mut RenderContext> {
+        let mut init = OpenGlInitParams {
+            get_proc_address,
+            get_proc_address_ctx: ptr::null_mut(),
+        };
+        let mut params = [
+            RenderParam {
+                kind: ffi::RENDER_PARAM_API_TYPE,
+                data: c"opengl".as_ptr().cast_mut().cast(),
+            },
+            RenderParam::new(ffi::RENDER_PARAM_OPENGL_INIT_PARAMS, &mut init),
+            RenderParam::END,
+        ];
+        let mut mpv = ptr::null_mut();
+        // SAFETY: The handle is live and has no render context yet, and the
+        // parameters outlive the call.
+        let status = self.with_context(|| unsafe {
+            (self.core.api.render_context_create)(&mut mpv, self.core.handle, params.as_mut_ptr())
+        });
+        self.core
+            .api
+            .check(status)
+            .context("mpv could not start its OpenGL renderer")?;
+        self.mpv.store(mpv, Ordering::Release);
+        Ok(mpv)
+    }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        // SAFETY: Both were created in `new` and are released once. The layer
+        // holds references of its own.
+        unsafe {
+            CGLReleaseContext(self.context);
+            CGLReleasePixelFormat(self.pixel_format);
+        }
+    }
+}
+
+unsafe extern "C" fn get_proc_address(_: *mut c_void, name: *const c_char) -> *mut c_void {
+    // SAFETY: mpv passes a NUL-terminated name. The OpenGL framework is linked
+    // into this process, so its functions are visible to a default lookup.
+    unsafe { libc::dlsym(libc::RTLD_DEFAULT, name) }
+}
+
+define_class!(
+    // SAFETY: `CAOpenGLLayer` is meant to be subclassed, and the overrides keep
+    // its contract. The class has no `Drop`.
+    #[unsafe(super(CAOpenGLLayer))]
+    #[name = "GpuiMpvVideoLayer"]
+    #[ivars = Arc<Renderer>]
+    struct VideoLayer;
+
+    impl VideoLayer {
+        // The caller releases what the two `copy` methods return.
+        #[unsafe(method(copyCGLPixelFormatForDisplayMask:))]
+        fn copy_pixel_format(&self, _mask: u32) -> *mut c_void {
+            // SAFETY: The pixel format lives as long as the renderer.
+            unsafe { CGLRetainPixelFormat(self.ivars().pixel_format) }
+        }
+
+        #[unsafe(method(copyCGLContextForPixelFormat:))]
+        fn copy_context(&self, _format: *mut c_void) -> *mut c_void {
+            // SAFETY: The context lives as long as the renderer.
+            unsafe { CGLRetainContext(self.ivars().context) }
+        }
+
+        #[unsafe(method(drawInCGLContext:pixelFormat:forLayerTime:displayTime:))]
+        fn draw_in_context(
+            &self,
+            _context: *mut c_void,
+            _format: *mut c_void,
+            _layer_time: f64,
+            _display_time: *const c_void,
+        ) {
+            self.ivars().draw();
+            // `super` would flush here. Core Animation flushes the context
+            // itself once this returns, as the buffer is double-buffered.
+        }
+    }
+);
+
+impl VideoLayer {
+    fn new(renderer: Arc<Renderer>) -> Retained<Self> {
+        let layer = Self::alloc().set_ivars(renderer);
+        // SAFETY: `init` is the superclass's designated initializer.
+        let layer: Retained<Self> = unsafe { msg_send![super(layer), init] };
+        layer.setAsynchronous(false);
+        layer.setOpaque(true);
+        // Draws a frame at the new size as part of the resize itself.
+        layer.setNeedsDisplayOnBoundsChange(true);
+        layer
+    }
+}
+
+define_class!(
+    // SAFETY: `NSView` is meant to be subclassed. The class has no `Drop`.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "GpuiMpvVideoView"]
+    #[ivars = Retained<VideoLayer>]
+    struct VideoView;
+
+    impl VideoView {
+        /// Leaves the keyboard to gpui.
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            false
+        }
+
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn did_move_to_window(&self) {
+            self.update_scale();
+        }
+
+        #[unsafe(method(viewDidChangeBackingProperties))]
+        fn did_change_backing_properties(&self) {
+            self.update_scale();
+        }
+    }
+);
+
+impl VideoView {
+    fn new(layer: Retained<VideoLayer>, main_thread: MainThreadMarker) -> Retained<Self> {
+        let view = Self::alloc(main_thread).set_ivars(layer);
+        // SAFETY: `initWithFrame:` is the superclass's designated initializer.
+        let view: Retained<Self> =
+            unsafe { msg_send![super(view), initWithFrame: NSRect::default()] };
+        // Setting the layer first makes the view host it instead of drawing.
+        view.setLayer(Some(view.ivars()));
+        view.setWantsLayer(true);
+        view
+    }
+
+    /// AppKit leaves the scale of a hosted layer to us. Without it, the video
+    /// would be drawn at half its resolution on a Retina display.
+    fn update_scale(&self) {
+        if let Some(window) = self.window() {
+            let layer = self.ivars();
+            layer.setContentsScale(window.backingScaleFactor());
+            layer.setNeedsDisplay();
+        }
+    }
+}
+
+/// A layer that the render thread may display.
+struct SharedLayer(Retained<VideoLayer>);
+
+// SAFETY: Core Animation allows layers to be displayed from any thread. The
+// render thread does nothing else with it.
+unsafe impl Send for SharedLayer {}
+
+enum Wake {
+    Frame,
+    Stop,
+}
+
+pub struct Surface {
+    view: NativeView,
+    wake: SyncSender<Wake>,
+    stopping: Arc<AtomicBool>,
+    finished: Receiver<()>,
+}
+
+impl Surface {
+    pub fn attach(
+        core: Arc<Core>,
+        starter: Starter,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Self> {
+        let main_thread = MainThreadMarker::new().context("windows live on the main thread")?;
+        let renderer = Arc::new(Renderer::new(core)?);
+        let layer = VideoLayer::new(renderer.clone());
+        let view = VideoView::new(layer.clone(), main_thread);
+        // SAFETY: The view is a live `NSView` that is in no hierarchy, and gpui
+        // retains it.
+        let view = unsafe { NativeView::new(NonNull::from(&*view).cast(), window, cx) }?;
+        view.set_background(gpui::black(), cx);
+
+        // One slot is enough: a wake-up says "look again", not "one more frame".
+        let (wake, woken) = mpsc::sync_channel(1);
+        let (finish, finished) = mpsc::channel();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let layer = SharedLayer(layer);
+        thread::Builder::new().name("mpv-render".into()).spawn({
+            let (wake, stopping) = (wake.clone(), stopping.clone());
+            move || {
+                let layer = layer;
+                if let Err(error) = render(&renderer, &layer, wake, &woken, &stopping, starter) {
+                    eprintln!("video: {error:#}");
+                }
+                finish.send(()).ok();
+            }
+        })?;
+        Ok(Self {
+            view,
+            wake,
+            stopping,
+            finished,
+        })
+    }
+
+    pub fn element(&self) -> impl IntoElement + use<> {
+        self.view.clone()
+    }
+
+    /// Stops rendering and frees mpv's render context, and reports whether that
+    /// finished within `timeout`.
+    pub fn shut_down(self, timeout: Duration) -> bool {
+        self.stopping.store(true, Ordering::Release);
+        // A full channel means that the thread is about to wake up anyway.
+        self.wake.try_send(Wake::Stop).ok();
+        self.finished.recv_timeout(timeout).is_ok()
+    }
+}
+
+/// The render thread: shows a frame whenever mpv has one.
+fn render(
+    renderer: &Renderer,
+    layer: &SharedLayer,
+    wake: SyncSender<Wake>,
+    woken: &Receiver<Wake>,
+    stopping: &AtomicBool,
+    starter: Starter,
+) -> Result<()> {
+    let api = &renderer.core.api;
+    let mpv = renderer.create_mpv_context()?;
+    let wake = Box::new(wake);
+    // SAFETY: The callback only uses `wake`, which outlives the render context.
+    unsafe {
+        (api.render_context_set_update_callback)(
+            mpv,
+            Some(wake_render_thread),
+            ptr::from_ref(&*wake).cast_mut().cast(),
+        );
+    }
+    starter.start();
+
+    while let Ok(Wake::Frame) = woken.recv() {
+        if stopping.load(Ordering::Acquire) {
+            break;
+        }
+        // SAFETY: Only this thread frees `mpv`, below.
+        let flags = renderer.with_context(|| unsafe { (api.render_context_update)(mpv) });
+        if flags & ffi::RENDER_UPDATE_FRAME == 0 {
+            continue;
+        }
+        renderer.frame_pending.store(true, Ordering::Release);
+        autoreleasepool(|_| {
+            layer.0.display();
+            // This thread has no run loop to commit the change for it.
+            CATransaction::flush();
+        });
+        renderer.skip_pending_frame();
+        // SAFETY: As above.
+        renderer.with_context(|| unsafe { (api.render_context_report_swap)(mpv) });
+    }
+
+    renderer.with_context(|| {
+        renderer.mpv.store(ptr::null_mut(), Ordering::Release);
+        // SAFETY: The context lock is held, so no draw is running, and none can
+        // start now that the pointer is null.
+        unsafe { (api.render_context_free)(mpv) };
+    });
+    drop(wake);
+    eprintln!(
+        "video: {} frames drawn, {} skipped",
+        renderer.drawn.load(Ordering::Relaxed),
+        renderer.skipped.load(Ordering::Relaxed),
+    );
+    Ok(())
+}
+
+/// mpv's update callback. It must not call libmpv or block.
+unsafe extern "C" fn wake_render_thread(wake: *mut c_void) {
+    // SAFETY: `render` passed a sender that outlives the render context.
+    let wake = unsafe { &*wake.cast::<SyncSender<Wake>>() };
+    wake.try_send(Wake::Frame).ok();
+}

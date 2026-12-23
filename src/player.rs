@@ -1,0 +1,256 @@
+//! The mpv core: options, commands and a state snapshot. The same on every OS.
+//!
+//! One thread makes every ordinary libmpv call. The UI sends it commands and
+//! reads the latest snapshot, so a slow libmpv call never blocks gpui.
+
+use crate::ffi::{self, Api, Handle};
+use anyhow::{Context as _, Result, bail};
+use std::{
+    ffi::{CStr, CString},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, Sender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(250);
+
+const OPTIONS: &[(&str, &str)] = &[
+    ("vo", "libmpv"),
+    // Safe hardware decoders without copy-back are listed per OS below.
+    ("hwdec", HWDEC),
+    // The default of 50 ms makes the render call block until display time.
+    ("video-timing-offset", "0"),
+    ("keep-open", "yes"),
+    ("cache", "yes"),
+    ("demuxer-max-bytes", "150MiB"),
+    ("network-timeout", "30"),
+    ("audio-channels", "auto"),
+    ("sub-auto", "no"),
+    ("subs-fallback", "no"),
+    // The app owns input.
+    ("input-default-bindings", "no"),
+    ("input-media-keys", "no"),
+    ("terminal", "no"),
+    // Defaults differ between mpv builds.
+    ("tls-verify", "yes"),
+    // Neither run nor read the user's own mpv setup.
+    ("ytdl", "no"),
+    ("load-scripts", "no"),
+    ("config", "no"),
+];
+
+const HWDEC: &str = if cfg!(target_os = "macos") {
+    "videotoolbox"
+} else if cfg!(target_os = "windows") {
+    "d3d11va"
+} else {
+    "nvdec,vaapi"
+};
+
+/// What the UI knows about playback.
+#[derive(Clone, Default)]
+pub struct Snapshot {
+    pub hwdec: String,
+    pub codec: String,
+    pub width: String,
+    pub height: String,
+    pub vo_drops: String,
+    pub decoder_drops: String,
+    pub position: String,
+    pub error: Option<String>,
+}
+
+enum Command {
+    Load,
+    Quit,
+}
+
+/// The mpv handle and the functions to use it with.
+pub struct Core {
+    pub api: Api,
+    pub handle: *mut Handle,
+}
+
+// SAFETY: libmpv's client API is thread-safe, and the handle is only destroyed
+// by the player thread, after the surface has let go of it.
+unsafe impl Send for Core {}
+// SAFETY: As above.
+unsafe impl Sync for Core {}
+
+pub struct Player {
+    core: Arc<Core>,
+    commands: Sender<Command>,
+    snapshot: Arc<Mutex<Arc<Snapshot>>>,
+    finished: Receiver<()>,
+}
+
+/// Starts playback once the surface can take frames.
+pub struct Starter {
+    core: Arc<Core>,
+    commands: Sender<Command>,
+}
+
+impl Starter {
+    pub fn start(self) {
+        send(&self.core, &self.commands, Command::Load);
+    }
+}
+
+impl Player {
+    /// Creates the mpv core. Call before gpui starts, as it can take a moment.
+    pub fn new(source: String) -> Result<Self> {
+        let source = CString::new(source).context("the source contains a NUL byte")?;
+        let api = Api::load()?;
+        // SAFETY: The function has no preconditions.
+        let handle = unsafe { (api.create)() };
+        if handle.is_null() {
+            bail!("libmpv could not create a player");
+        }
+        let core = Arc::new(Core { api, handle });
+        for (name, value) in OPTIONS {
+            core.set_option(name, value)?;
+        }
+        // SAFETY: The handle is live and not yet initialized.
+        core.api
+            .check(unsafe { (core.api.initialize)(core.handle) })
+            .context("libmpv could not start")?;
+
+        let snapshot = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
+        let (commands, received) = mpsc::channel();
+        let (finish, finished) = mpsc::channel();
+        thread::Builder::new().name("mpv-player".into()).spawn({
+            let core = core.clone();
+            let snapshot = snapshot.clone();
+            move || {
+                run(&core, &source, &received, &snapshot);
+                // SAFETY: The surface is gone, so nothing uses the handle after this.
+                unsafe { (core.api.terminate_destroy)(core.handle) };
+                finish.send(()).ok();
+            }
+        })?;
+        Ok(Self {
+            core,
+            commands,
+            snapshot,
+            finished,
+        })
+    }
+
+    pub fn core(&self) -> Arc<Core> {
+        self.core.clone()
+    }
+
+    pub fn starter(&self) -> Starter {
+        Starter {
+            core: self.core.clone(),
+            commands: self.commands.clone(),
+        }
+    }
+
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        self.snapshot.lock().unwrap().clone()
+    }
+
+    /// Destroys the core, and reports whether that finished within `timeout`.
+    ///
+    /// The surface must have been shut down first: libmpv requires its render
+    /// context to be freed before the core.
+    pub fn shut_down(self, timeout: Duration) -> bool {
+        send(&self.core, &self.commands, Command::Quit);
+        self.finished.recv_timeout(timeout).is_ok()
+    }
+}
+
+fn send(core: &Core, commands: &Sender<Command>, command: Command) {
+    if commands.send(command).is_ok() {
+        // SAFETY: The player thread was still receiving, so the handle is live.
+        // It destroys the handle only after `Quit`, which is the last command.
+        unsafe { (core.api.wakeup)(core.handle) };
+    }
+}
+
+fn run(core: &Core, source: &CStr, commands: &Receiver<Command>, snapshot: &Mutex<Arc<Snapshot>>) {
+    let mut error = None;
+    let mut next_snapshot = Instant::now();
+    loop {
+        // SAFETY: This is the only thread that waits for events.
+        let event = unsafe { &*(core.api.wait_event)(core.handle, 0.1) };
+        match event.event_id {
+            ffi::EVENT_SHUTDOWN => return,
+            ffi::EVENT_FILE_LOADED => error = None,
+            ffi::EVENT_END_FILE => {
+                // SAFETY: libmpv sets `data` to this struct for this event, and
+                // it is valid until the next `wait_event`.
+                let end = unsafe { &*event.data.cast::<ffi::EventEndFile>() };
+                if end.reason == ffi::END_FILE_REASON_ERROR {
+                    error = core.api.check(end.error).err().map(|e| e.to_string());
+                }
+            }
+            _ => {}
+        }
+        while let Ok(command) = commands.try_recv() {
+            match command {
+                Command::Load => {
+                    if let Err(e) = core.command(&[c"loadfile", source]) {
+                        error = Some(e.to_string());
+                    }
+                }
+                Command::Quit => return,
+            }
+        }
+        if event.event_id == ffi::EVENT_NONE && Instant::now() >= next_snapshot {
+            next_snapshot = Instant::now() + SNAPSHOT_INTERVAL;
+            let current = Arc::new(Snapshot {
+                hwdec: core.property(c"hwdec-current"),
+                codec: core.property(c"video-format"),
+                width: core.property(c"width"),
+                height: core.property(c"height"),
+                vo_drops: core.property(c"frame-drop-count"),
+                decoder_drops: core.property(c"decoder-frame-drop-count"),
+                position: core.property(c"time-pos"),
+                error: error.clone(),
+            });
+            *snapshot.lock().unwrap() = current;
+        }
+    }
+}
+
+impl Core {
+    fn set_option(&self, name: &str, value: &str) -> Result<()> {
+        let (c_name, c_value) = (CString::new(name)?, CString::new(value)?);
+        // SAFETY: The handle is live and both strings outlive the call.
+        let status =
+            unsafe { (self.api.set_option_string)(self.handle, c_name.as_ptr(), c_value.as_ptr()) };
+        self.api
+            .check(status)
+            .with_context(|| format!("libmpv rejected the option {name}={value}"))
+    }
+
+    fn command(&self, args: &[&CStr]) -> Result<()> {
+        let mut args: Vec<_> = args.iter().map(|arg| arg.as_ptr()).collect();
+        args.push(std::ptr::null());
+        // SAFETY: The handle is live, and the array is null-terminated and
+        // outlives the call along with its strings.
+        self.api
+            .check(unsafe { (self.api.command)(self.handle, args.as_mut_ptr()) })
+    }
+
+    /// The property as text, or an empty string while it has no value.
+    fn property(&self, name: &CStr) -> String {
+        // SAFETY: The handle is live and the name outlives the call.
+        let value = unsafe { (self.api.get_property_string)(self.handle, name.as_ptr()) };
+        if value.is_null() {
+            return String::new();
+        }
+        // SAFETY: libmpv returned a NUL-terminated string that we own.
+        let text = unsafe { CStr::from_ptr(value) }
+            .to_string_lossy()
+            .into_owned();
+        // SAFETY: The string came from libmpv and is freed once.
+        unsafe { (self.api.free)(value.cast()) };
+        text
+    }
+}
