@@ -8,7 +8,7 @@
 use super::Stats;
 use crate::{
     ffi::{self, OpenGlFbo, OpenGlInitParams, RenderContext, RenderParam},
-    player::{Core, Starter},
+    player::{Core, Link},
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use gpui::{App, Bounds, IntoElement, Pixels, Styled, Window, canvas};
@@ -491,12 +491,7 @@ pub struct Surface {
 }
 
 impl Surface {
-    pub fn attach(
-        core: Arc<Core>,
-        starter: Starter,
-        window: &mut Window,
-        _: &mut App,
-    ) -> Result<Self> {
+    pub fn attach(link: Link, window: &mut Window, _: &mut App) -> Result<Self> {
         let handles = (
             HasDisplayHandle::display_handle(window)?.as_raw(),
             HasWindowHandle::window_handle(window)?.as_raw(),
@@ -515,8 +510,8 @@ impl Surface {
         thread::Builder::new().name("mpv-render".into()).spawn({
             let shared = shared.clone();
             move || {
-                if let Err(error) = render(core, starter, &display, video, &shared) {
-                    eprintln!("video: {error:#}");
+                if let Err(error) = render(&link, &display, video, &shared) {
+                    link.surface_failed(&error);
                 }
                 finish.send(()).ok();
             }
@@ -570,8 +565,7 @@ impl Surface {
 
 /// The render thread. `video` drops last, after EGL has let go of its surface.
 fn render(
-    core: Arc<Core>,
-    starter: Starter,
+    link: &Link,
     display: &DisplayPointer,
     mut video: Video,
     shared: &Arc<Shared>,
@@ -580,7 +574,6 @@ fn render(
     let handle = video.queue.handle();
 
     // EGL starts at the right size, so it has to wait for gpui's first layout.
-    let mut starter = Some(starter);
     let mut renderer: Option<Renderer> = None;
     let mut current: Option<Geometry> = None;
     loop {
@@ -609,12 +602,9 @@ fn render(
                     (geometry.buffer.0.max(1), geometry.buffer.1.max(1)),
                 )
             }?;
-            let mpv = MpvContext::new(core.clone(), &gl, display.0, shared.clone())?;
+            let mpv = MpvContext::new(link.core(), &gl, display.0, shared.clone())?;
             renderer = Some(Renderer { mpv, gl });
-            // mpv would open a window of its own if a file loaded earlier.
-            if let Some(starter) = starter.take() {
-                starter.start();
-            }
+            link.surface_ready();
         }
         let Some(Renderer { mpv, gl }) = &renderer else {
             continue;
@@ -657,18 +647,6 @@ fn render(
     }
 
     drop(renderer);
-    let stats = shared.timing.lock().unwrap().stats;
-    eprintln!(
-        "video: {} frames drawn, {} skipped, longest gap {} ms (before frame {}), \
-         slowest frame {} ms; {} shown, {} discarded, longest gap on screen {} ms",
-        stats.drawn,
-        stats.skipped,
-        stats.longest_gap.as_millis(),
-        stats.longest_gap_frame,
-        stats.slowest_frame.as_millis(),
-        stats.shown,
-        stats.discarded,
-        stats.longest_shown_gap.as_millis(),
-    );
+    log::debug!("{:?}", shared.timing.lock().unwrap().stats);
     Ok(())
 }

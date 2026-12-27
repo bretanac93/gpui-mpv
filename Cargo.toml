@@ -3,25 +3,32 @@ name = "gpui-mpv"
 version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Proof of concept: mpv video below gpui controls"
+description = "libmpv video below gpui content, with the app's own controls on top"
 publish = false
 
 [dependencies]
 anyhow = "1"
-ctrlc = { version = "3", features = ["termination"] }
 libloading = "0.9"
+log = "0.4"
+
+[dev-dependencies]
+ctrlc = { version = "3", features = ["termination"] }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 gpui = "0.3.0"
+
+[target.'cfg(not(target_os = "windows"))'.dev-dependencies]
 # `runtime_shaders` avoids needing Xcode's separately installed Metal toolchain.
 gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Official gpui can't place a surface below its content on Windows. Cargo wants
-# other names here, so `main.rs` renames these back.
+# another name here, so `lib.rs` renames it back.
 gpui_fast = { package = "gpui-fast", version = "=0.1.24" }
-gpui_platform_fast = { package = "gpui-fast-platform", version = "=0.1.24" }
 windows = { version = "0.62", features = ["Win32_Graphics_DirectComposition"] }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+gpui_platform_fast = { package = "gpui-fast-platform", version = "=0.1.24" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
@@ -31,8 +38,6 @@ objc2-foundation = { version = "0.3.2", features = ["NSGeometry", "NSString"] }
 objc2-quartz-core = { version = "0.3.2", features = ["CALayer", "CAOpenGLLayer", "CATransaction"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# gpui has no Linux window system unless one is enabled.
-gpui_platform = { version = "0.3.0", features = ["wayland"] }
 khronos-egl = { version = "6", features = ["dynamic"] }
 raw-window-handle = "0.6"
 # Must resolve to the crates that gpui uses, as they share its connection.
@@ -40,3 +45,7 @@ wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
 wayland-egl = "0.32"
 wayland-protocols = { version = "0.32", features = ["client"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# gpui has no Linux window system unless one is enabled.
+gpui_platform = { version = "0.3.0", features = ["wayland"] }

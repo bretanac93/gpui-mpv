@@ -1,4 +1,4 @@
-//! The part of libmpv's C API that the PoC uses, loaded at runtime.
+//! The part of libmpv's C API that this crate uses, loaded at runtime.
 //!
 //! Loading instead of linking means that a missing or too old libmpv gives a
 //! clear message. A linked one would stop the process before `main`.

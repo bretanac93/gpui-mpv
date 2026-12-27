@@ -15,7 +15,7 @@
 use super::Stats;
 use crate::{
     ffi::{self, OpenGlFbo, OpenGlInitParams, RenderContext, RenderParam},
-    player::{Core, Starter},
+    player::{Core, Link},
 };
 use anyhow::{Context as _, Result, bail};
 use gpui::{App, IntoElement, NativeView, Window};
@@ -413,14 +413,9 @@ pub struct Surface {
 }
 
 impl Surface {
-    pub fn attach(
-        core: Arc<Core>,
-        starter: Starter,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Result<Self> {
+    pub fn attach(link: Link, window: &mut Window, cx: &mut App) -> Result<Self> {
         let main_thread = MainThreadMarker::new().context("windows live on the main thread")?;
-        let renderer = Arc::new(Renderer::new(core)?);
+        let renderer = Arc::new(Renderer::new(link.core())?);
         let layer = VideoLayer::new(renderer.clone());
         let view = VideoView::new(layer.clone(), main_thread);
         // SAFETY: The view is a live `NSView` that is in no hierarchy, and gpui
@@ -437,8 +432,8 @@ impl Surface {
             let (wake, stopping, renderer) = (wake.clone(), stopping.clone(), renderer.clone());
             move || {
                 let layer = layer;
-                if let Err(error) = render(&renderer, &layer, wake, &woken, &stopping, starter) {
-                    eprintln!("video: {error:#}");
+                if let Err(error) = render(&renderer, &layer, wake, &woken, &stopping, &link) {
+                    link.surface_failed(&error);
                 }
                 finish.send(()).ok();
             }
@@ -485,7 +480,7 @@ fn render(
     wake: SyncSender<Wake>,
     woken: &Receiver<Wake>,
     stopping: &AtomicBool,
-    starter: Starter,
+    link: &Link,
 ) -> Result<()> {
     let api = &renderer.core.api;
     let mpv = renderer.create_mpv_context()?;
@@ -498,7 +493,7 @@ fn render(
             ptr::from_ref(&*wake).cast_mut().cast(),
         );
     }
-    starter.start();
+    link.surface_ready();
 
     while let Ok(Wake::Frame) = woken.recv() {
         if stopping.load(Ordering::Acquire) {
@@ -514,16 +509,7 @@ fn render(
         unsafe { (api.render_context_free)(mpv) };
     });
     drop(wake);
-    let stats = renderer.timing.lock().unwrap().stats;
-    eprintln!(
-        "video: {} frames drawn, {} skipped, longest gap {} ms (before frame {}), \
-         slowest frame {} ms",
-        stats.drawn,
-        stats.skipped,
-        stats.longest_gap.as_millis(),
-        stats.longest_gap_frame,
-        stats.slowest_frame.as_millis(),
-    );
+    log::debug!("{:?}", renderer.timing.lock().unwrap().stats);
     Ok(())
 }
 

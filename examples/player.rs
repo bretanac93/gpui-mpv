@@ -1,34 +1,23 @@
-//! The PoC player: a window, controls and keys. The same on every OS.
+//! A small player: a window, controls and keys. The same on every OS.
 
 #[cfg(target_os = "windows")]
 extern crate gpui_fast as gpui;
 #[cfg(target_os = "windows")]
 extern crate gpui_platform_fast as gpui_platform;
 
-// Windows does not use the render API so far.
-#[cfg_attr(target_os = "windows", allow(dead_code))]
-mod ffi;
-mod player;
-mod surface;
-
 use gpui::{
-    AnyElement, App, AsyncWindowContext, Bounds, Context, FocusHandle, KeyBinding, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Task, WeakEntity, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, canvas, deferred, div,
-    prelude::*, px, relative, rgba, size,
+    App, AsyncWindowContext, Bounds, Context, Entity, FocusHandle, KeyBinding, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Task, WeakEntity, Window, WindowBounds,
+    WindowOptions, actions, canvas, div, prelude::*, px, relative, rgba, size,
 };
-use player::{Command, Player, Snapshot};
+use gpui_mpv::{State, Stats, TrackKind, Video, above_video, window_background};
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     process::ExitCode,
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
-use surface::{Stats, Surface};
 
 actions!(
     player,
@@ -45,103 +34,73 @@ actions!(
 );
 
 const SEEK_STEP: f64 = 10.;
-const REFRESH_INTERVAL: Duration = Duration::from_millis(100);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
-/// What has to be torn down, in order, before the process ends.
-struct Playback {
-    surface: Option<Surface>,
-    player: Player,
-}
-
-type SharedPlayback = Rc<RefCell<Option<Playback>>>;
-
 struct PlayerView {
-    playback: SharedPlayback,
-    state: Arc<Snapshot>,
+    video: Entity<Video>,
     focus: FocusHandle,
     show_stats: bool,
     /// Where the seek bar was last laid out.
     seek_bar: Rc<Cell<Bounds<Pixels>>>,
     /// The position being dragged to, as a fraction of the duration.
     dragging: Option<f64>,
-    _refresh: Task<()>,
     _stress_test: Option<Task<()>>,
 }
 
 impl PlayerView {
-    fn new(playback: SharedPlayback, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(video: Entity<Video>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        let refresh = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(REFRESH_INTERVAL).await;
-                if INTERRUPTED.load(Ordering::Relaxed) {
-                    cx.update(|cx| cx.quit());
-                    break;
-                }
-                if this.update(cx, Self::refresh).is_err() {
-                    break;
+        // Prints a failure once. The view itself needs no observer to stay fresh.
+        let mut printed = None;
+        cx.observe(&video, move |_, video, cx| {
+            let state = video.read(cx).state();
+            if state.error != printed {
+                printed = state.error.clone();
+                if printed.is_some() {
+                    eprintln!("{}", error_text(state));
                 }
             }
-        });
+        })
+        .detach();
         let stress_test = std::env::var_os("GPUI_MPV_STRESS_TEST").map(|_| {
             cx.spawn_in(window, async move |this, cx| {
                 stress_test(this, cx).await.ok();
             })
         });
         Self {
-            playback,
-            state: Arc::default(),
+            video,
             focus,
             show_stats: false,
             seek_bar: Rc::default(),
             dragging: None,
-            _refresh: refresh,
             _stress_test: stress_test,
         }
     }
 
-    /// Redraws only when the player has published a new snapshot.
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        let playback = self.playback.borrow();
-        let Some(playback) = playback.as_ref() else {
-            return;
+    /// Selects the track after the selected one, and none after the last.
+    fn next_track(&self, kind: TrackKind, cx: &App) {
+        let video = self.video.read(cx);
+        let mut tracks = video.state().tracks.iter().filter(|t| t.kind == kind);
+        let next = match tracks.clone().any(|track| track.selected) {
+            true => tracks.skip_while(|track| !track.selected).nth(1),
+            false => tracks.next(),
         };
-        let state = playback.player.snapshot();
-        if !Arc::ptr_eq(&state, &self.state) {
-            if state.error.is_some() && state.error != self.state.error {
-                eprintln!("{}", error_text(&state));
-            }
-            self.state = state;
-            cx.notify();
-        }
-    }
-
-    fn send(&self, command: Command) {
-        if let Some(playback) = self.playback.borrow().as_ref() {
-            playback.player.send(command);
-        }
+        video.select_track(kind, next.map(|track| track.id));
     }
 
     fn toggle_stats(&mut self, _: &ToggleStats, _: &mut Window, cx: &mut Context<Self>) {
         self.show_stats = !self.show_stats;
         if self.show_stats {
-            self.with_surface(Surface::reset_timing);
+            self.video.read(cx).reset_timing();
         }
         cx.notify();
     }
 
-    fn with_surface<R>(&self, body: impl FnOnce(&Surface) -> R) -> Option<R> {
-        let playback = self.playback.borrow();
-        playback.as_ref()?.surface.as_ref().map(body)
-    }
-
     fn drag_to(&mut self, x: Pixels, cx: &mut Context<Self>) {
         let bar = self.seek_bar.get();
-        if bar.size.width > px(0.) && self.state.duration.is_some() {
+        if bar.size.width > px(0.) && self.video.read(cx).state().duration.is_some() {
             let fraction = (x - bar.left()) / bar.size.width;
             self.dragging = Some(f64::from(fraction).clamp(0., 1.));
             cx.notify();
@@ -149,17 +108,20 @@ impl PlayerView {
     }
 
     fn finish_drag(&mut self, cx: &mut Context<Self>) {
-        if let (Some(fraction), Some(duration)) = (self.dragging.take(), self.state.duration) {
-            self.send(Command::SeekTo(fraction * duration));
+        let video = self.video.read(cx);
+        if let (Some(fraction), Some(duration)) = (self.dragging.take(), video.state().duration) {
+            video.seek_to(fraction * duration);
             cx.notify();
         }
     }
 
     fn render_controls(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let duration = self.state.duration.unwrap_or(0.);
+        let state = self.video.read(cx).state();
+        let paused = state.paused;
+        let duration = state.duration.unwrap_or(0.);
         let position = match self.dragging {
             Some(fraction) => fraction * duration,
-            None => self.state.position.unwrap_or(0.),
+            None => state.position.unwrap_or(0.),
         };
         div()
             .id("controls")
@@ -187,8 +149,8 @@ impl PlayerView {
                     .bg(rgba(0xffffff22))
                     .hover(|style| style.bg(rgba(0xffffff44)))
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, _| this.send(Command::TogglePause)))
-                    .child(if self.state.paused { "Play" } else { "Pause" }),
+                    .on_click(cx.listener(|this, _, _, cx| this.video.read(cx).toggle_pause()))
+                    .child(if paused { "Play" } else { "Pause" }),
             )
             .child(format_time(position))
             .child(self.render_seek_bar(position, duration, cx))
@@ -261,9 +223,10 @@ impl PlayerView {
             )
     }
 
-    fn render_stats(&self) -> impl IntoElement + use<> {
-        let state = &self.state;
-        let surface = self.with_surface(Surface::stats).unwrap_or_default();
+    fn render_stats(&self, cx: &App) -> impl IntoElement + use<> {
+        let state = self.video.read(cx).state();
+        let mpv = &state.diagnostics;
+        let surface = self.video.read(cx).stats();
         div()
             .absolute()
             .top(px(24.))
@@ -274,19 +237,19 @@ impl PlayerView {
             .text_color(gpui::white())
             .text_sm()
             .children([
-                state.mpv_version.clone(),
+                mpv.mpv_version.clone(),
                 format!(
                     "video: {} {}x{} at {} fps",
-                    state.codec, state.width, state.height, state.fps
+                    mpv.codec, mpv.width, mpv.height, mpv.fps
                 ),
-                format!("hwdec-current: {}", state.hwdec),
+                format!("hwdec-current: {}", mpv.hwdec),
                 format!(
                     "mpv dropped: {} vo, {} decoder",
-                    state.vo_drops, state.decoder_drops
+                    mpv.vo_drops, mpv.decoder_drops
                 ),
                 format!(
                     "audio/video offset: {:.0} ms",
-                    state.av_offset.unwrap_or(0.) * 1000.
+                    mpv.av_offset.unwrap_or(0.) * 1000.
                 ),
                 format!("drawn: {}, skipped: {}", surface.drawn, surface.skipped),
                 format!(
@@ -300,16 +263,17 @@ impl PlayerView {
                     surface.discarded,
                     surface.longest_shown_gap.as_millis()
                 ),
-                format!("audio: {}", or_none(&state.audio)),
-                format!("subtitles: {}", or_none(&state.subtitle)),
+                format!("audio: {}", selected(state, TrackKind::Audio)),
+                format!("subtitles: {}", selected(state, TrackKind::Subtitle)),
             ])
     }
 }
 
 impl Render for PlayerView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let video = self.with_surface(Surface::element);
-        let error = self.state.error.is_some().then(|| {
+        let video = self.video.read(cx);
+        let state = video.state();
+        let error = state.error.is_some().then(|| {
             div()
                 .absolute()
                 .top_1_2()
@@ -317,41 +281,35 @@ impl Render for PlayerView {
                 .flex()
                 .justify_center()
                 .text_color(gpui::white())
-                .child(error_text(&self.state))
+                .child(error_text(state))
         });
+        let video = video.element();
         div()
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &TogglePause, _, _| this.send(Command::TogglePause)))
-            .on_action(cx.listener(|this, _: &SeekBack, _, _| {
-                this.send(Command::SeekBy(-SEEK_STEP));
+            .on_action(cx.listener(|this, _: &TogglePause, _, cx| {
+                this.video.read(cx).toggle_pause();
             }))
-            .on_action(cx.listener(|this, _: &SeekForward, _, _| {
-                this.send(Command::SeekBy(SEEK_STEP));
+            .on_action(cx.listener(|this, _: &SeekBack, _, cx| {
+                this.video.read(cx).seek_by(-SEEK_STEP);
             }))
-            .on_action(cx.listener(|this, _: &NextSubtitle, _, _| {
-                this.send(Command::NextSubtitle);
+            .on_action(cx.listener(|this, _: &SeekForward, _, cx| {
+                this.video.read(cx).seek_by(SEEK_STEP);
             }))
-            .on_action(cx.listener(|this, _: &NextAudio, _, _| this.send(Command::NextAudio)))
+            .on_action(cx.listener(|this, _: &NextSubtitle, _, cx| {
+                this.next_track(TrackKind::Subtitle, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextAudio, _, cx| {
+                this.next_track(TrackKind::Audio, cx);
+            }))
             .on_action(cx.listener(Self::toggle_stats))
             .on_action(|_: &ToggleFullscreen, window, _| window.toggle_fullscreen())
             .on_action(|_: &Quit, _, cx| cx.quit())
             .size_full()
             .relative()
-            // A background would hide a video that sits below gpui's content.
-            .when(video.is_none(), |root| root.bg(gpui::black()))
-            .children(video)
+            .child(video)
             .children(error.map(above_video))
-            .children(self.show_stats.then(|| above_video(self.render_stats())))
+            .children(self.show_stats.then(|| above_video(self.render_stats(cx))))
             .child(above_video(self.render_controls(cx)))
-    }
-}
-
-/// Draws over the video. On Windows, gpui-fast puts only deferred content there.
-fn above_video(content: impl IntoElement) -> AnyElement {
-    if cfg!(target_os = "windows") {
-        deferred(content).into_any_element()
-    } else {
-        content.into_any_element()
     }
 }
 
@@ -364,18 +322,16 @@ async fn stress_test(
     let wait =
         |cx: &AsyncWindowContext, ms| cx.background_executor().timer(Duration::from_millis(ms));
     let start = |view: &WeakEntity<PlayerView>, cx: &mut AsyncWindowContext| {
-        view.update(cx, |view, _| {
-            view.with_surface(|surface| {
-                surface.reset_timing();
-                surface.stats()
-            })
-            .unwrap_or_default()
+        view.update(cx, |view, cx| {
+            let video = view.video.read(cx);
+            video.reset_timing();
+            video.stats()
         })
     };
     let report =
         |view: &WeakEntity<PlayerView>, cx: &mut AsyncWindowContext, name, before: Stats| {
-            view.update_in(cx, |view, window, _| {
-                let after = view.with_surface(Surface::stats).unwrap_or_default();
+            view.update_in(cx, |view, window, cx| {
+                let after = view.video.read(cx).stats();
                 eprintln!(
                     "{name}: {} drawn, {} skipped, longest gap {} ms, slowest frame {} ms, \
                  {} shown, {} discarded, longest gap on screen {} ms, window {} by {}, {}",
@@ -421,7 +377,7 @@ async fn stress_test(
 }
 
 /// Never includes the source, which can be a secret URL.
-fn error_text(state: &Snapshot) -> String {
+fn error_text(state: &State) -> String {
     let error = state.error.as_deref().unwrap_or_default();
     match state.position {
         Some(position) => format!("Playback failed at {}: {error}", format_time(position)),
@@ -429,8 +385,18 @@ fn error_text(state: &Snapshot) -> String {
     }
 }
 
-fn or_none(text: &str) -> &str {
-    if text.is_empty() { "none" } else { text }
+/// Describes the selected track of a kind, such as `2 spa High tone`.
+fn selected(state: &State, kind: TrackKind) -> String {
+    let mut tracks = state.tracks.iter();
+    let Some(track) = tracks.find(|track| track.kind == kind && track.selected) else {
+        return "none".into();
+    };
+    let parts = [
+        Some(track.id.to_string()),
+        track.language.clone(),
+        track.title.clone(),
+    ];
+    parts.into_iter().flatten().collect::<Vec<_>>().join(" ")
 }
 
 /// `m:ss`, or `h:mm:ss` from one hour.
@@ -441,32 +407,6 @@ fn format_time(seconds: f64) -> String {
         format!("{hours}:{minutes:02}:{seconds:02}")
     } else {
         format!("{minutes}:{seconds:02}")
-    }
-}
-
-fn shut_down(playback: &SharedPlayback) {
-    let Some(playback) = playback.borrow_mut().take() else {
-        return;
-    };
-    let state = playback.player.snapshot();
-    eprintln!(
-        "mpv: hwdec {}, dropped {} vo and {} decoder, at {:.1} s",
-        or_none(&state.hwdec),
-        or_none(&state.vo_drops),
-        or_none(&state.decoder_drops),
-        state.position.unwrap_or(0.),
-    );
-    // mpv requires its render context to be freed before the core.
-    if let Some(surface) = playback.surface
-        && !surface.shut_down(SHUTDOWN_TIMEOUT)
-    {
-        eprintln!("shutdown: the render thread did not stop in time");
-        return;
-    }
-    if playback.player.shut_down(SHUTDOWN_TIMEOUT) {
-        eprintln!("shutdown: clean");
-    } else {
-        eprintln!("shutdown: mpv did not stop in time");
     }
 }
 
@@ -488,42 +428,21 @@ fn read_source() -> Option<String> {
 
 fn main() -> ExitCode {
     let Some(source) = read_source() else {
-        eprintln!(
-            "usage: gpui-mpv <file or URL>\n       gpui-mpv -   (reads it from standard input)"
-        );
+        eprintln!("usage: player <file or URL>\n       player -   (reads it from standard input)");
         return ExitCode::FAILURE;
-    };
-    let player = match Player::new(source) {
-        Ok(player) => player,
-        Err(error) => {
-            eprintln!("error: {error:#}");
-            return ExitCode::FAILURE;
-        }
     };
     if let Err(error) = ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::Relaxed)) {
         eprintln!("Ctrl+C will not shut down cleanly: {error}");
     }
 
     gpui_platform::application().run(move |cx: &mut App| {
-        let playback: SharedPlayback = Rc::new(RefCell::new(Some(Playback {
-            surface: None,
-            player,
-        })));
-        cx.on_app_quit({
-            let playback = playback.clone();
-            move |_| {
-                shut_down(&playback);
-                async {}
+        cx.on_window_closed(|cx, _| cx.quit()).detach();
+        cx.spawn(async |cx| {
+            while !INTERRUPTED.load(Ordering::Relaxed) {
+                let timer = cx.background_executor().timer(Duration::from_millis(100));
+                timer.await;
             }
-        })
-        .detach();
-        cx.on_window_closed({
-            let playback = playback.clone();
-            move |cx, _| {
-                // `on_app_quit` comes too late: gpui destroys the window first.
-                shut_down(&playback);
-                cx.quit();
-            }
+            cx.update(|cx| cx.quit());
         })
         .detach();
         cx.bind_keys([
@@ -543,23 +462,21 @@ fn main() -> ExitCode {
             // Video plays on while the window is unfocused, and so must the
             // controls over it.
             inactive_frame_interval: None,
-            // On Linux the video shows through the window. macOS cuts a hole.
-            window_background: if cfg!(target_os = "linux") {
-                WindowBackgroundAppearance::Transparent
-            } else {
-                WindowBackgroundAppearance::Opaque
-            },
+            window_background: window_background(),
             ..Default::default()
         };
         let opened = cx.open_window(options, move |window, cx| {
-            if let Some(playback) = playback.borrow_mut().as_mut() {
-                let (core, starter) = (playback.player.core(), playback.player.starter());
-                match Surface::attach(core, starter, window, cx) {
-                    Ok(surface) => playback.surface = Some(surface),
-                    Err(error) => eprintln!("video: {error:#}"),
+            let video = Video::open(window, cx).and_then(|video| {
+                video.read(cx).load(&source)?;
+                Ok(video)
+            });
+            match video {
+                Ok(video) => cx.new(|cx| PlayerView::new(video, window, cx)),
+                Err(error) => {
+                    eprintln!("error: {error:#}");
+                    std::process::exit(1);
                 }
             }
-            cx.new(|cx| PlayerView::new(playback.clone(), window, cx))
         });
         cx.spawn(async move |cx| {
             if let Err(error) = opened.await {

@@ -1,7 +1,7 @@
-//! The mpv core: options, commands and a state snapshot. The same on every OS.
+//! The mpv core: options, commands and the playback state. The same on every OS.
 //!
 //! One thread makes every ordinary libmpv call. The UI sends it commands and
-//! reads the latest snapshot, so a slow libmpv call never blocks gpui.
+//! reads the latest state, so a slow libmpv call never blocks gpui.
 
 use crate::ffi::{self, Api, Handle};
 use anyhow::{Context as _, Result, bail};
@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(200);
+const STATE_INTERVAL: Duration = Duration::from_millis(200);
 
 const OPTIONS: &[(&str, &str)] = &[
     ("hwdec", HWDEC),
@@ -66,43 +66,89 @@ const HWDEC: &str = if cfg!(target_os = "macos") {
     "nvdec,vaapi"
 };
 
-/// What the UI knows about playback.
-///
-/// Text fields are empty while mpv has no value for them.
-#[derive(Clone, Default)]
-pub struct Snapshot {
-    /// Seconds. After an error, the last position that was known.
+/// What mpv last said about playback.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct State {
+    /// In seconds. After an error, the last position that was known.
     pub position: Option<f64>,
+    /// In seconds. `None` for a live stream, or before the source has loaded.
     pub duration: Option<f64>,
     pub paused: bool,
-    pub audio: String,
-    pub subtitle: String,
+    /// Playback has stopped to wait for the network.
+    pub buffering: bool,
+    /// Playback has reached the end. The last frame stays visible.
+    pub ended: bool,
+    /// In percent. 100 leaves the source's volume as it is.
+    pub volume: f64,
+    pub muted: bool,
+    pub tracks: Vec<Track>,
+    /// Why playback failed. Never contains the source.
+    pub error: Option<String>,
+    pub diagnostics: Diagnostics,
+    /// The address of mpv's swapchain.
+    #[cfg(target_os = "windows")]
+    pub(crate) swapchain: Option<usize>,
+}
+
+/// A video, audio or subtitle track of the source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Track {
+    /// Unique among the tracks of the same kind.
+    pub id: i64,
+    pub kind: TrackKind,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub selected: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackKind {
+    Video,
+    Audio,
+    Subtitle,
+}
+
+impl TrackKind {
+    /// The property that selects a track of this kind.
+    fn property(self) -> &'static CStr {
+        match self {
+            Self::Video => c"vid",
+            Self::Audio => c"aid",
+            Self::Subtitle => c"sid",
+        }
+    }
+}
+
+/// Details for a stats overlay or a bug report, as mpv words them.
+///
+/// Text is empty while mpv has no value for it.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Diagnostics {
+    pub mpv_version: String,
     pub codec: String,
     pub width: String,
     pub height: String,
-    pub hwdec: String,
     pub fps: String,
+    /// The hardware decoder in use, or `no`.
+    pub hwdec: String,
+    /// Frames that mpv dropped after decoding them.
     pub vo_drops: String,
+    /// Frames that mpv never decoded.
     pub decoder_drops: String,
     /// Seconds that the video is ahead of the audio (negative) or behind it.
     pub av_offset: Option<f64>,
-    pub mpv_version: String,
-    pub error: Option<String>,
-    /// The address of mpv's swapchain.
-    #[cfg(target_os = "windows")]
-    pub swapchain: Option<usize>,
 }
 
-pub enum Command {
-    TogglePause,
-    SeekBy(f64),
-    SeekTo(f64),
-    NextAudio,
-    NextSubtitle,
-    Load,
-    /// Sets the size of mpv's swapchain, in physical pixels.
-    #[cfg(target_os = "windows")]
-    Resize(i32, i32),
+enum Request {
+    Command(Vec<CString>),
+    Load(CString),
+    /// The surface can take frames, so a source may load.
+    SurfaceReady,
+    #[cfg(not(target_os = "windows"))]
+    SurfaceFailed(String),
     Quit,
 }
 
@@ -119,41 +165,82 @@ unsafe impl Send for Core {}
 unsafe impl Sync for Core {}
 
 pub struct Player {
-    core: Arc<Core>,
-    commands: Sender<Command>,
-    snapshot: Arc<Mutex<Arc<Snapshot>>>,
+    link: Link,
     finished: Receiver<()>,
 }
 
-/// Starts playback once the surface can take frames.
-pub struct Starter {
+/// Talks to the player thread. The surface has one too.
+#[derive(Clone)]
+pub struct Link {
     core: Arc<Core>,
-    commands: Sender<Command>,
-    #[cfg(target_os = "windows")]
-    snapshot: Arc<Mutex<Arc<Snapshot>>>,
+    requests: Sender<Request>,
+    state: Arc<Mutex<Arc<State>>>,
 }
 
-impl Starter {
+impl Link {
     #[cfg(not(target_os = "windows"))]
-    pub fn start(self) {
-        send(&self.core, &self.commands, Command::Load);
+    pub fn core(&self) -> Arc<Core> {
+        self.core.clone()
     }
 
-    #[cfg(target_os = "windows")]
-    pub fn send(&self, command: Command) {
-        send(&self.core, &self.commands, command);
+    pub fn state(&self) -> Arc<State> {
+        self.state.lock().unwrap().clone()
     }
 
-    #[cfg(target_os = "windows")]
-    pub fn swapchain(&self) -> Option<usize> {
-        self.snapshot.lock().unwrap().swapchain
+    pub fn load(&self, source: &str) -> Result<()> {
+        let source = CString::new(source).context("the source contains a NUL byte")?;
+        self.send(Request::Load(source));
+        Ok(())
+    }
+
+    /// Runs an mpv command. Its failure is only logged, as it runs later.
+    pub fn command(&self, args: &[&str]) -> Result<()> {
+        let args = args
+            .iter()
+            .map(|&arg| CString::new(arg))
+            .collect::<Result<Vec<_>, _>>()
+            .context("the command contains a NUL byte")?;
+        self.send(Request::Command(args));
+        Ok(())
+    }
+
+    pub fn select_track(&self, kind: TrackKind, id: Option<i64>) {
+        let id = id.map_or_else(|| "no".to_string(), |id| id.to_string());
+        self.set(kind.property(), &id);
+    }
+
+    /// Sets a property to a value that never contains a NUL byte.
+    pub fn set(&self, property: &CStr, value: &str) {
+        let value = CString::new(value).unwrap_or_default();
+        self.send(Request::Command(vec![
+            c"set".into(),
+            property.into(),
+            value,
+        ]));
+    }
+
+    pub fn surface_ready(&self) {
+        self.send(Request::SurfaceReady);
+    }
+
+    /// Lets the app know, as there will be no video.
+    #[cfg(not(target_os = "windows"))]
+    pub fn surface_failed(&self, error: &anyhow::Error) {
+        log::error!("the video surface failed: {error:#}");
+        self.send(Request::SurfaceFailed(format!("{error:#}")));
+    }
+
+    fn send(&self, request: Request) {
+        if self.requests.send(request).is_ok() {
+            // SAFETY: The player thread was still receiving, so the handle is
+            // live. It destroys the handle only after `Quit`, the last request.
+            unsafe { (self.core.api.wakeup)(self.core.handle) };
+        }
     }
 }
 
 impl Player {
-    /// Creates the mpv core. Call before gpui starts, as it can take a moment.
-    pub fn new(source: String) -> Result<Self> {
-        let source = CString::new(source).context("the source contains a NUL byte")?;
+    pub fn new() -> Result<Self> {
         let api = Api::load()?;
         // SAFETY: The function has no preconditions.
         let handle = unsafe { (api.create)() };
@@ -169,46 +256,31 @@ impl Player {
             .check(unsafe { (core.api.initialize)(core.handle) })
             .context("libmpv could not start")?;
 
-        let snapshot = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
-        let (commands, received) = mpsc::channel();
+        let state = Arc::new(Mutex::new(Arc::new(State::default())));
+        let (requests, received) = mpsc::channel();
         let (finish, finished) = mpsc::channel();
         thread::Builder::new().name("mpv-player".into()).spawn({
             let core = core.clone();
-            let snapshot = snapshot.clone();
+            let state = state.clone();
             move || {
-                run(&core, &source, &received, &snapshot);
+                run(&core, &received, &state);
                 // SAFETY: The surface is gone, so nothing uses the handle after this.
                 unsafe { (core.api.terminate_destroy)(core.handle) };
                 finish.send(()).ok();
             }
         })?;
         Ok(Self {
-            core,
-            commands,
-            snapshot,
+            link: Link {
+                core,
+                requests,
+                state,
+            },
             finished,
         })
     }
 
-    pub fn core(&self) -> Arc<Core> {
-        self.core.clone()
-    }
-
-    pub fn starter(&self) -> Starter {
-        Starter {
-            core: self.core.clone(),
-            commands: self.commands.clone(),
-            #[cfg(target_os = "windows")]
-            snapshot: self.snapshot.clone(),
-        }
-    }
-
-    pub fn send(&self, command: Command) {
-        send(&self.core, &self.commands, command);
-    }
-
-    pub fn snapshot(&self) -> Arc<Snapshot> {
-        self.snapshot.lock().unwrap().clone()
+    pub fn link(&self) -> &Link {
+        &self.link
     }
 
     /// Destroys the core, and reports whether that finished within `timeout`.
@@ -216,29 +288,28 @@ impl Player {
     /// The surface must have been shut down first: libmpv requires its render
     /// context to be freed before the core.
     pub fn shut_down(self, timeout: Duration) -> bool {
-        self.send(Command::Quit);
+        self.link.send(Request::Quit);
         self.finished.recv_timeout(timeout).is_ok()
     }
 }
 
-fn send(core: &Core, commands: &Sender<Command>, command: Command) {
-    if commands.send(command).is_ok() {
-        // SAFETY: The player thread was still receiving, so the handle is live.
-        // It destroys the handle only after `Quit`, which is the last command.
-        unsafe { (core.api.wakeup)(core.handle) };
-    }
-}
-
-fn run(core: &Core, source: &CStr, commands: &Receiver<Command>, snapshot: &Mutex<Arc<Snapshot>>) {
+fn run(core: &Core, requests: &Receiver<Request>, state: &Mutex<Arc<State>>) {
     let mut error = None;
     let mut position = None;
-    let mut next_snapshot = Instant::now();
+    let mut tracks = TrackList::default();
+    // mpv would open a window of its own for a file that loads too early.
+    let mut surface_ready = false;
+    let mut waiting = None;
+    let mut next_state = Instant::now();
     loop {
         // SAFETY: This is the only thread that waits for events.
         let event = unsafe { &*(core.api.wait_event)(core.handle, 0.1) };
         match event.event_id {
             ffi::EVENT_SHUTDOWN => return,
-            ffi::EVENT_FILE_LOADED => error = None,
+            ffi::EVENT_FILE_LOADED => {
+                error = None;
+                tracks = TrackList::default();
+            }
             ffi::EVENT_END_FILE => {
                 // SAFETY: libmpv sets `data` to this struct for this event, and
                 // it is valid until the next `wait_event`.
@@ -249,53 +320,84 @@ fn run(core: &Core, source: &CStr, commands: &Receiver<Command>, snapshot: &Mute
             }
             _ => {}
         }
-        while let Ok(command) = commands.try_recv() {
-            next_snapshot = Instant::now();
-            let result = match command {
-                Command::TogglePause => core.command(&[c"cycle", c"pause"]),
-                Command::SeekBy(seconds) => core.seek(seconds, c"relative+exact"),
-                Command::SeekTo(seconds) => core.seek(seconds, c"absolute+exact"),
-                Command::NextAudio => core.command(&[c"cycle", c"audio"]),
-                Command::NextSubtitle => core.command(&[c"cycle", c"sub"]),
-                Command::Load => {
-                    let result = core.command(&[c"loadfile", source]);
-                    error = result.as_ref().err().map(ToString::to_string);
-                    result
+        while let Ok(request) = requests.try_recv() {
+            next_state = Instant::now();
+            match request {
+                Request::Command(args) => {
+                    let args: Vec<_> = args.iter().map(CString::as_c_str).collect();
+                    if let Err(e) = core.command(&args) {
+                        // Only the name, as an argument can hold a secret URL.
+                        log::warn!("mpv refused the command {:?}: {e}", args.first());
+                    }
                 }
-                #[cfg(target_os = "windows")]
-                Command::Resize(width, height) => CString::new(format!("{width}x{height}"))
-                    .map_err(Into::into)
-                    .and_then(|size| core.command(&[c"set", c"d3d11-composition-size", &size])),
-                Command::Quit => return,
-            };
-            if let Err(e) = result {
-                eprintln!("mpv refused a command: {e}");
+                Request::Load(source) => waiting = Some(source),
+                Request::SurfaceReady => surface_ready = true,
+                #[cfg(not(target_os = "windows"))]
+                Request::SurfaceFailed(e) => error = Some(e),
+                Request::Quit => return,
+            }
+            if surface_ready && let Some(source) = waiting.take() {
+                position = None;
+                error = core
+                    .command(&[c"loadfile", &source])
+                    .err()
+                    .map(|e| e.to_string());
             }
         }
-        if Instant::now() >= next_snapshot {
-            next_snapshot = Instant::now() + SNAPSHOT_INTERVAL;
+        if Instant::now() >= next_state {
+            next_state = Instant::now() + STATE_INTERVAL;
             position = core.number(c"time-pos").or(position);
-            let current = Arc::new(Snapshot {
+            tracks.update(core);
+            let current = State {
                 position,
                 duration: core.number(c"duration"),
-                paused: core.property(c"pause") == "yes",
-                audio: core.track("audio"),
-                subtitle: core.track("sub"),
-                hwdec: core.property(c"hwdec-current"),
-                codec: core.property(c"video-format"),
-                width: core.property(c"width"),
-                height: core.property(c"height"),
-                vo_drops: core.property(c"frame-drop-count"),
-                decoder_drops: core.property(c"decoder-frame-drop-count"),
-                fps: core.property(c"container-fps"),
-                av_offset: core.number(c"avsync"),
-                mpv_version: core.property(c"mpv-version"),
+                paused: core.flag(c"pause"),
+                buffering: core.flag(c"paused-for-cache"),
+                ended: core.flag(c"eof-reached"),
+                volume: core.number(c"volume").unwrap_or(100.),
+                muted: core.flag(c"mute"),
+                tracks: tracks.tracks.clone(),
                 error: error.clone(),
+                diagnostics: Diagnostics {
+                    mpv_version: core.property(c"mpv-version"),
+                    codec: core.property(c"video-format"),
+                    width: core.property(c"width"),
+                    height: core.property(c"height"),
+                    fps: core.property(c"container-fps"),
+                    hwdec: core.property(c"hwdec-current"),
+                    vo_drops: core.property(c"frame-drop-count"),
+                    decoder_drops: core.property(c"decoder-frame-drop-count"),
+                    av_offset: core.number(c"avsync"),
+                },
                 #[cfg(target_os = "windows")]
                 swapchain: core.property(c"display-swapchain").parse().ok(),
-            });
-            *snapshot.lock().unwrap() = current;
+            };
+            // An unchanged state keeps its address, which tells the UI so.
+            let mut state = state.lock().unwrap();
+            if **state != current {
+                *state = Arc::new(current);
+            }
         }
+    }
+}
+
+/// The tracks, read again only when their number or the selection changes: a
+/// film can have dozens, and each takes several calls.
+#[derive(Default)]
+struct TrackList {
+    key: [String; 4],
+    tracks: Vec<Track>,
+}
+
+impl TrackList {
+    fn update(&mut self, core: &Core) {
+        let key = [c"track-list/count", c"vid", c"aid", c"sid"].map(|name| core.property(name));
+        if key == self.key {
+            return;
+        }
+        let count = key[0].parse().unwrap_or(0);
+        self.key = key;
+        self.tracks = (0..count).filter_map(|index| core.track(index)).collect();
     }
 }
 
@@ -319,24 +421,32 @@ impl Core {
             .check(unsafe { (self.api.command)(self.handle, args.as_mut_ptr()) })
     }
 
-    fn seek(&self, seconds: f64, mode: &CStr) -> Result<()> {
-        let seconds = CString::new(format!("{seconds:.3}"))?;
-        self.command(&[c"seek", &seconds, mode])
-    }
-
     fn number(&self, name: &CStr) -> Option<f64> {
         self.property(name).parse().ok()
     }
 
-    /// Describes the selected track of a kind, such as `2 spa High tone`.
-    fn track(&self, kind: &str) -> String {
-        ["id", "lang", "title"]
-            .iter()
-            .filter_map(|field| CString::new(format!("current-tracks/{kind}/{field}")).ok())
-            .map(|name| self.property(&name))
-            .filter(|value| !value.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
+    fn flag(&self, name: &CStr) -> bool {
+        self.property(name) == "yes"
+    }
+
+    /// `None` for a kind of track that this crate doesn't know.
+    fn track(&self, index: usize) -> Option<Track> {
+        let field = |name| {
+            let name = CString::new(format!("track-list/{index}/{name}")).ok()?;
+            Some(self.property(&name)).filter(|value| !value.is_empty())
+        };
+        Some(Track {
+            id: field("id")?.parse().ok()?,
+            kind: match field("type")?.as_str() {
+                "video" => TrackKind::Video,
+                "audio" => TrackKind::Audio,
+                "sub" => TrackKind::Subtitle,
+                _ => return None,
+            },
+            language: field("lang"),
+            title: field("title"),
+            selected: field("selected").as_deref() == Some("yes"),
+        })
     }
 
     /// The property as text, or an empty string while it has no value.
@@ -360,41 +470,79 @@ impl Core {
 mod tests {
     use super::*;
 
-    /// Polls the snapshot until `done` holds, for up to five seconds.
-    fn wait_for(player: &Player, what: &str, done: impl Fn(&Snapshot) -> bool) {
+    /// Polls the state until `done` holds, for up to five seconds.
+    fn wait_for(player: &Player, what: &str, done: impl Fn(&State) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !done(&player.snapshot()) {
+        while !done(&player.link().state()) {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    fn selected(state: &State, kind: TrackKind) -> Option<i64> {
+        let mut tracks = state.tracks.iter();
+        tracks
+            .find(|track| track.kind == kind && track.selected)
+            .map(|track| track.id)
     }
 
     /// Runs without a surface, so mpv plays the audio and shows no video.
     #[test]
     #[ignore = "needs libmpv and scripts/make-test-media.sh"]
     fn commands_change_playback() {
-        let player = Player::new("media/tracks-1080p60.mkv".into()).unwrap();
-        player.starter().start();
+        let player = Player::new().unwrap();
+        let link = player.link().clone();
+        link.load("media/tracks-1080p60.mkv").unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(link.state().duration, None, "loaded before the surface");
+        link.surface_ready();
         wait_for(&player, "playback", |s| s.position > Some(0.2));
-        assert!(player.snapshot().audio.starts_with("1 eng"));
+        let state = link.state();
+        assert_eq!(selected(&state, TrackKind::Audio), Some(1));
+        let audio = state.tracks.iter().filter(|t| t.kind == TrackKind::Audio);
+        let languages: Vec<_> = audio.map(|t| t.language.as_deref()).collect();
+        assert_eq!(languages, [Some("eng"), Some("spa")]);
 
-        player.send(Command::TogglePause);
+        link.set(c"pause", "yes");
         wait_for(&player, "pause", |s| s.paused);
-        player.send(Command::SeekTo(20.));
+        link.command(&["seek", "20", "absolute+exact"]).unwrap();
         wait_for(&player, "an absolute seek", |s| {
             s.position.is_some_and(|p| (p - 20.).abs() < 0.1)
         });
-        player.send(Command::SeekBy(-10.));
+        link.command(&["seek", "-10", "relative+exact"]).unwrap();
         wait_for(&player, "a relative seek", |s| {
             s.position.is_some_and(|p| (p - 10.).abs() < 0.1)
         });
-        player.send(Command::NextAudio);
-        wait_for(&player, "the next audio track", |s| {
-            s.audio.starts_with("2 spa")
+        link.select_track(TrackKind::Audio, Some(2));
+        wait_for(&player, "the second audio track", |s| {
+            selected(s, TrackKind::Audio) == Some(2)
         });
-        let before = player.snapshot().subtitle.clone();
-        player.send(Command::NextSubtitle);
-        wait_for(&player, "the next subtitle", |s| s.subtitle != before);
+        link.select_track(TrackKind::Subtitle, Some(1));
+        wait_for(&player, "a subtitle", |s| {
+            selected(s, TrackKind::Subtitle) == Some(1)
+        });
+        link.select_track(TrackKind::Subtitle, None);
+        wait_for(&player, "no subtitle", |s| {
+            selected(s, TrackKind::Subtitle).is_none()
+        });
+        link.set(c"volume", "40");
+        wait_for(&player, "the volume", |s| s.volume == 40.);
+
+        link.load("media/does-not-exist.mkv").unwrap();
+        wait_for(&player, "an error", |s| s.error.is_some());
+        let error = link.state().error.clone().unwrap();
+        assert!(
+            !error.contains("does-not-exist"),
+            "the error names the source"
+        );
+        link.load("media/h264-1080p60.mkv").unwrap();
+        wait_for(&player, "recovery", |s| {
+            s.error.is_none() && s.position.is_some()
+        });
+
+        link.command(&["seek", "100", "absolute-percent"]).unwrap();
+        link.set(c"pause", "no");
+        wait_for(&player, "the end", |s| s.ended);
 
         assert!(player.shut_down(Duration::from_secs(3)));
     }

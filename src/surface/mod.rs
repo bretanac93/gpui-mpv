@@ -9,8 +9,11 @@
 
 use std::time::Duration;
 
-/// Counted by us, because mpv only counts the frames that it drops itself.
-#[derive(Clone, Copy, Default)]
+/// How frames reached the screen. mpv counts only the frames that it drops itself.
+///
+/// All zero on Windows, where mpv presents by itself.
+#[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
 pub struct Stats {
     /// New frames drawn.
     pub drawn: u64,
@@ -46,4 +49,4 @@ mod windows;
 pub use windows::Surface;
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-compile_error!("the PoC has no video surface for this OS yet");
+compile_error!("gpui-mpv supports macOS, Linux and Windows");
