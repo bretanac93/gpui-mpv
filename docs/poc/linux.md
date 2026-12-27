@@ -1,8 +1,7 @@
 # Linux (Wayland) findings
 
 Status: the subsurface route works on Hyprland with an NVIDIA GPU, without a
-resize protocol. Window decoration rules, a display scale other than 1.25, and
-other compositors in a session of their own are still open.
+resize protocol. Other compositors in a session of their own are still open.
 
 ## Setup
 
@@ -41,7 +40,7 @@ presentation-time feedback. "Seen" means judged by eye.
 | 3 | Controls over the video | Pass, seen |
 | 4 | 10 resizes in 6 s at 4K60 | Pass, measured: longest gap on screen 26 to 37 ms, tiled and floating, focused and unfocused. Resizing by hand showed no borders or gaps, seen |
 | 5 | Fullscreen on and off | Pass, measured: longest gap on screen 22 to 27 ms. Hyprland focused the window each time, so unfocused is not covered |
-| 6 | Display scaling | Pass at 1.25, seen. Other scales not tested |
+| 6 | Display scaling | Pass at 1.25, seen. At 1, screenshots show sharp edges and no gap, and playback went on after the scale changed under it |
 | 7 | Seek, audio and subtitle switching | Pass, seen for seeking and subtitles, and covered by an automated test |
 | 8 | HTTPS URL that redirects | Pass, measured: a public URL with two redirects played, and three seeks landed |
 | 9 | Quitting during playback | Pass: `SIGINT`, and three closes by the compositor, were all clean |
@@ -75,6 +74,11 @@ The cause was not looked into.
 was hidden, and playback resumed cleanly, seen. The compositor discards the
 frames meanwhile, and the player still draws them, which is wasted work.
 
+**Window effects,** checked in screenshots of a floating window, not by a person
+watching: rounding clips the corners of the video, and opacity applies to the
+video and the controls alike, with and without blur. No frames were discarded.
+A shadow was on in one run, but was not visible enough to judge.
+
 ## sway
 
 sway 1.12, nested in a Hyprland window: the same stress test had no discarded
@@ -103,8 +107,8 @@ passes through Hyprland, and the output was too narrow for the full resizes.
 
 ## Unknown
 
-- Opacity, blur, rounding and shadow rules on the player's window.
-- A display scale of 1, and moving between displays.
+- Moving between displays, and how long the video pauses when the scale changes.
+- How shadows look.
 - GNOME, KDE, and sway in its own session.
 - AMD and Intel GPUs, and VA-API.
 - HDR output, and whether memory stays flat over a long playback.
