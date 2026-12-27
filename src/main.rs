@@ -380,11 +380,17 @@ async fn stress_test(
             })
         };
 
+    // On Wayland only the compositor can really resize a window, so there a
+    // script does it, starting when it reads the line below.
+    let external = std::env::var("GPUI_MPV_STRESS_TEST").is_ok_and(|value| value == "external");
     wait(cx, 4_000).await;
     let before = start(&view, cx)?;
+    eprintln!("stress test: resizing");
     for step in 0..10 {
         let shrink = if step % 2 == 0 { 300. } else { 0. };
-        cx.update(|window, _| window.resize(size(px(1280. - shrink), px(720. - shrink / 2.))))?;
+        if !external {
+            cx.update(|window, _| window.resize(size(px(1280. - shrink), px(720. - shrink / 2.))))?;
+        }
         wait(cx, 600).await;
     }
     report(&view, cx, "resize", before)?;
