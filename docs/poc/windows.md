@@ -1,18 +1,19 @@
 # Windows findings
 
-Status: route A works in a virtual machine without a GPU. That shows that the
-design holds. **Performance, hardware decoding and real drivers are untested,**
-so there is no verdict on Windows yet.
+Status: route A works on a real PC, with hardware decoding. One problem is open:
+**video frames were lost, for up to 2 seconds, in runs where the mouse or
+keyboard was used.** Several checks by eye were not made.
 
 ## Setup
 
-| | |
-|---|---|
-| Machine | QEMU virtual machine, 12 cores, 16 GB, no GPU. Direct3D runs in software |
-| OS | Windows 11, build 26200, 1280x800, scale 100% |
-| mpv | Development build `v0.42.0-269-gafd386480`, client API 2.7 |
-| gpui | `gpui-fast` 0.1.24 |
-| Rust | 1.101.0 |
+| | Virtual machine | PC |
+|---|---|---|
+| Used for | Building, stacking, input, sizes | Speed, decoding, load |
+| GPU, driver | None, Direct3D in software | NVIDIA RTX 4070 Ti SUPER, 32.0.16.1088. An Intel iGPU is present |
+| Display | 1280x800, scale 100% | 2560x1440 at 164 Hz. Scale and HDR state not recorded |
+
+Both ran Windows 11 build 26200, the same mpv development build
+(`v0.42.0-269-gafd386480`, client API 2.7), `gpui-fast` 0.1.24 and Rust 1.101.0.
 
 ## How it works
 
@@ -25,23 +26,53 @@ so there is no verdict on Windows yet.
 - `force-window=yes` keeps the swapchain for as long as the player lives.
 - Cargo gives gpui-fast another name on Windows, and `main.rs` renames it back.
 
-## Results in the virtual machine
+## Results
 
-Judged from screenshots and the player's log, with mouse and key input sent to
-the desktop. A person has not checked them.
+"Measured" means counted by PresentMon 2.6.1, mpv or Windows on the PC.
+"Screenshot" means checked in screenshots of the virtual machine. **Nobody has
+confirmed the picture by eye on Windows.**
 
 | # | Test | Result |
 |---|---|---|
-| 1 | Steady playback | Not tested. Software rendering dropped many frames |
-| 2 | Hardware decoding | Not tested, no GPU |
-| 3 | Controls over the video | Pass: on top, translucent, and they take the mouse |
-| 4 | Resizing | Correct size after single and quick resizes. Stalls and stretched frames in between not tested |
-| 5 | Fullscreen on and off | Correct picture. Stalls not tested |
-| 6 | Display scaling | Not tested |
-| 7 | Seek, audio, subtitles | Seeking and subtitles work. No sound device, so audio is not tested |
-| 8 | HTTPS URL that redirects | Not tested |
-| 9 | Quitting during playback | Closing the window was clean each time. `Ctrl+C` not tested |
-| 10 | Load at 4K60 | Not tested |
+| 1 | Steady playback, 30 s per file | **Not a clean pass**, measured: 4 of 6 files under 1% lost. The other two lost 4.3% and 21.6%, and had input during the run. See below |
+| 2 | Hardware decoding | Pass, measured: `d3d11va` for every test file, 10-bit included |
+| 3 | Controls over the video | Pass, screenshot: on top, translucent, and they take the mouse |
+| 4 | 10 resizes in 6 s at 4K60 | Pass for stalls, measured: longest gap on screen 97 ms, against a limit of 100 ms. Sizes are right afterwards, screenshot. Stretched frames in between, and unfocused, not covered |
+| 5 | Fullscreen on and off | Pass for stalls, measured: longest gap on screen 79 ms. Unfocused not covered |
+| 6 | Display scaling | **Not tested** |
+| 7 | Seek, audio, subtitles | Seeking and subtitles work, screenshot. Audio switching not confirmed |
+| 8 | HTTPS URL that redirects | Playback passes, measured. Seeking in it not tested |
+| 9 | Quitting during playback | Closing the window was clean in all 9 runs. `Ctrl+C` not confirmed |
+| 10 | Load at 4K60 HEVC | Measured: 4.2% of one CPU core, 412 MB resident, 11% decoder |
+
+Per file, on the PC, from 4 s after the start:
+
+| File | mpv drops | Not shown | Longest gap on screen | CPU | Input during the run |
+|---|---|---|---|---|---|
+| H.264 1080p60 | 0 | 14 of 1,743 | 249 ms | 6.6% | Yes |
+| H.264 2160p60 | 0 | 72 of 1,692 | 479 ms | 4.5% | Yes |
+| HEVC 1080p60 | 0 | 0 of 1,695 | 18 ms | 6.1% | None |
+| HEVC 2160p60 | 0 | 1 of 1,692 | 30 ms | 4.2% | A little |
+| HEVC 10-bit 2160p60 | 0 | 367 of 1,696 | 2,141 ms | 21.2% | The most |
+| H.264 1080p60, two audio tracks | 0 | 2 of 1,716 | 30 ms | 2.5% | At the start |
+
+## Open problem: frames lost during input
+
+- Every gap over 100 ms came while the PC was being used and the interface was
+  redrawing 70 to 350 times per second, instead of 6 to 10.
+- mpv kept presenting 60 frames per second through nearly all of it. One 300 ms
+  pause in mpv, in the H.264 2160p60 run, may be a seek. The rest was lost
+  between mpv and the screen.
+- During the gaps Windows was switching the video between its own hardware plane
+  and ordinary composition. The 10-bit run switched 197 times.
+- That run also kept losing 5 to 11 frames per second for 9 s after the input
+  stopped, which this does not explain.
+
+The likely cause is that mouse movement makes gpui redraw, and those redraws
+disturb the video. **This is not proven:** nobody recorded what was done or seen,
+and PresentMon may count wrongly while Windows switches between the two ways.
+A repeat with scripted mouse movement would settle it. If it is confirmed, first
+try limiting how often the interface redraws, then route B.
 
 ## Findings about the design
 
@@ -57,9 +88,11 @@ the desktop. A person has not checked them.
 
 ## Unknown
 
-- Everything marked as not tested above.
+- The open problem above, and everything marked as not tested or not confirmed.
+- Unfocused resizing. The script's helper window did not take the focus.
 - Recovery after the graphics device is lost. gpui-fast then makes a new visual,
   and the player does not yet attach the swapchain to it.
 - Whether the video and the controls resize in the same frame.
-- Route B, the Direct3D 11 render API. Route A has given no reason to try it.
+- Route B, the Direct3D 11 render API, which was not tried.
+- AMD and Intel GPUs, and memory over a long playback.
 - HDR. mpv can't read the display's HDR capabilities in this mode.
