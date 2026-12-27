@@ -4,7 +4,7 @@ A proof of concept that plays video with libmpv inside a
 [gpui](https://github.com/zed-industries/gpui) window, with gpui content drawn
 on top. mpv draws into its own native surface below gpui's.
 
-It is not a library yet. Today it is one small player that works on macOS only,
+It is not a library yet. Today it is one small player for macOS and Wayland,
 with a control bar and a stats overlay drawn over the video.
 
 ## Run
