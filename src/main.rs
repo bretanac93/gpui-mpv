@@ -1,13 +1,21 @@
 //! The PoC player: a window, controls and keys. The same on every OS.
 
+#[cfg(target_os = "windows")]
+extern crate gpui_fast as gpui;
+#[cfg(target_os = "windows")]
+extern crate gpui_platform_fast as gpui_platform;
+
+// Windows does not use the render API so far.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 mod ffi;
 mod player;
 mod surface;
 
 use gpui::{
-    App, AsyncWindowContext, Bounds, Context, FocusHandle, KeyBinding, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Task, WeakEntity, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowOptions, actions, canvas, div, prelude::*, px, relative, rgba, size,
+    AnyElement, App, AsyncWindowContext, Bounds, Context, FocusHandle, KeyBinding, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Task, WeakEntity, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, canvas, deferred, div,
+    prelude::*, px, relative, rgba, size,
 };
 use player::{Command, Player, Snapshot};
 use std::{
@@ -332,9 +340,18 @@ impl Render for PlayerView {
             // A background would hide a video that sits below gpui's content.
             .when(video.is_none(), |root| root.bg(gpui::black()))
             .children(video)
-            .children(error)
-            .children(self.show_stats.then(|| self.render_stats()))
-            .child(self.render_controls(cx))
+            .children(error.map(above_video))
+            .children(self.show_stats.then(|| above_video(self.render_stats())))
+            .child(above_video(self.render_controls(cx)))
+    }
+}
+
+/// Draws over the video. On Windows, gpui-fast puts only deferred content there.
+fn above_video(content: impl IntoElement) -> AnyElement {
+    if cfg!(target_os = "windows") {
+        deferred(content).into_any_element()
+    } else {
+        content.into_any_element()
     }
 }
 

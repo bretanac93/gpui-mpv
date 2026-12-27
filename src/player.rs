@@ -18,10 +18,7 @@ use std::{
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(200);
 
 const OPTIONS: &[(&str, &str)] = &[
-    ("vo", "libmpv"),
     ("hwdec", HWDEC),
-    // The default of 50 ms makes the render call block until display time.
-    ("video-timing-offset", "0"),
     ("keep-open", "yes"),
     ("cache", "yes"),
     ("demuxer-max-bytes", "150MiB"),
@@ -39,6 +36,25 @@ const OPTIONS: &[(&str, &str)] = &[
     ("ytdl", "no"),
     ("load-scripts", "no"),
     ("config", "no"),
+];
+
+/// mpv draws where and when we tell it to.
+#[cfg(not(target_os = "windows"))]
+const OUTPUT: &[(&str, &str)] = &[
+    ("vo", "libmpv"),
+    // The default of 50 ms makes the render call block until display time.
+    ("video-timing-offset", "0"),
+];
+
+/// mpv draws into a swapchain of its own, which has no window.
+#[cfg(target_os = "windows")]
+const OUTPUT: &[(&str, &str)] = &[
+    ("vo", "gpu-next"),
+    ("gpu-context", "d3d11"),
+    ("d3d11-output-mode", "composition"),
+    ("d3d11-composition-size", "1280x720"),
+    // Keeps the swapchain for as long as the player lives.
+    ("force-window", "yes"),
 ];
 
 /// Hardware decoders without copy-back.
@@ -72,6 +88,9 @@ pub struct Snapshot {
     pub av_offset: Option<f64>,
     pub mpv_version: String,
     pub error: Option<String>,
+    /// The address of mpv's swapchain.
+    #[cfg(target_os = "windows")]
+    pub swapchain: Option<usize>,
 }
 
 pub enum Command {
@@ -81,6 +100,9 @@ pub enum Command {
     NextAudio,
     NextSubtitle,
     Load,
+    /// Sets the size of mpv's swapchain, in physical pixels.
+    #[cfg(target_os = "windows")]
+    Resize(i32, i32),
     Quit,
 }
 
@@ -107,11 +129,24 @@ pub struct Player {
 pub struct Starter {
     core: Arc<Core>,
     commands: Sender<Command>,
+    #[cfg(target_os = "windows")]
+    snapshot: Arc<Mutex<Arc<Snapshot>>>,
 }
 
 impl Starter {
+    #[cfg(not(target_os = "windows"))]
     pub fn start(self) {
         send(&self.core, &self.commands, Command::Load);
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn send(&self, command: Command) {
+        send(&self.core, &self.commands, command);
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn swapchain(&self) -> Option<usize> {
+        self.snapshot.lock().unwrap().swapchain
     }
 }
 
@@ -126,7 +161,7 @@ impl Player {
             bail!("libmpv could not create a player");
         }
         let core = Arc::new(Core { api, handle });
-        for (name, value) in OPTIONS {
+        for (name, value) in OPTIONS.iter().chain(OUTPUT) {
             core.set_option(name, value)?;
         }
         // SAFETY: The handle is live and not yet initialized.
@@ -163,6 +198,8 @@ impl Player {
         Starter {
             core: self.core.clone(),
             commands: self.commands.clone(),
+            #[cfg(target_os = "windows")]
+            snapshot: self.snapshot.clone(),
         }
     }
 
@@ -225,6 +262,10 @@ fn run(core: &Core, source: &CStr, commands: &Receiver<Command>, snapshot: &Mute
                     error = result.as_ref().err().map(ToString::to_string);
                     result
                 }
+                #[cfg(target_os = "windows")]
+                Command::Resize(width, height) => CString::new(format!("{width}x{height}"))
+                    .map_err(Into::into)
+                    .and_then(|size| core.command(&[c"set", c"d3d11-composition-size", &size])),
                 Command::Quit => return,
             };
             if let Err(e) = result {
@@ -250,6 +291,8 @@ fn run(core: &Core, source: &CStr, commands: &Receiver<Command>, snapshot: &Mute
                 av_offset: core.number(c"avsync"),
                 mpv_version: core.property(c"mpv-version"),
                 error: error.clone(),
+                #[cfg(target_os = "windows")]
+                swapchain: core.property(c"display-swapchain").parse().ok(),
             });
             *snapshot.lock().unwrap() = current;
         }
