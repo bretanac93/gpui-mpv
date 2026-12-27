@@ -1,6 +1,6 @@
 //! The native video surface beneath gpui's content. One implementation per OS.
 //!
-//! Each provides `Surface` with the same three functions:
+//! Each provides `Surface` with the same functions:
 //!
 //! - `attach` creates the surface and starts rendering into it.
 //! - `element` is the gpui element that the video shows through.
@@ -22,6 +22,12 @@ pub struct Stats {
     pub longest_gap_frame: u64,
     /// The longest that drawing and presenting one frame took.
     pub slowest_frame: Duration,
+    /// New frames that the compositor says it showed. Zero where it can't say.
+    pub shown: u64,
+    /// New frames that the compositor says it never showed.
+    pub discarded: u64,
+    /// The longest time on screen between two new frames.
+    pub longest_shown_gap: Duration,
 }
 
 #[cfg(target_os = "macos")]
@@ -29,5 +35,10 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::Surface;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::Surface;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 compile_error!("the PoC has no video surface for this OS yet");

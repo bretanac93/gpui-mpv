@@ -22,6 +22,8 @@ pub const RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
 pub const RENDER_PARAM_OPENGL_FBO: c_int = 3;
 pub const RENDER_PARAM_FLIP_Y: c_int = 4;
 pub const RENDER_PARAM_DEPTH: c_int = 5;
+#[cfg(target_os = "linux")]
+pub const RENDER_PARAM_WL_DISPLAY: c_int = 9;
 pub const RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
 pub const RENDER_PARAM_SKIP_RENDERING: c_int = 13;
 

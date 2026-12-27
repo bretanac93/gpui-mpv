@@ -20,3 +20,14 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", features = ["NSResponder", "NSView", "NSWindow", "objc2-quartz-core"] }
 objc2-foundation = { version = "0.3.2", features = ["NSGeometry", "NSString"] }
 objc2-quartz-core = { version = "0.3.2", features = ["CALayer", "CAOpenGLLayer", "CATransaction"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# gpui has no Linux window system unless one is enabled.
+gpui_platform = { version = "0.3.0", features = ["wayland"] }
+khronos-egl = { version = "6", features = ["dynamic"] }
+raw-window-handle = "0.6"
+# Must resolve to the crates that gpui uses, as they share its connection.
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-egl = "0.32"
+wayland-protocols = { version = "0.32", features = ["client"] }

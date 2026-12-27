@@ -6,8 +6,8 @@ mod surface;
 
 use gpui::{
     App, AsyncWindowContext, Bounds, Context, FocusHandle, KeyBinding, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Task, WeakEntity, Window, WindowBounds, WindowOptions,
-    actions, canvas, div, prelude::*, px, relative, rgba, size,
+    MouseMoveEvent, MouseUpEvent, Pixels, Task, WeakEntity, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowOptions, actions, canvas, div, prelude::*, px, relative, rgba, size,
 };
 use player::{Command, Player, Snapshot};
 use std::{
@@ -286,6 +286,12 @@ impl PlayerView {
                     surface.longest_gap.as_millis(),
                     surface.slowest_frame.as_millis()
                 ),
+                format!(
+                    "compositor: {} shown, {} discarded, longest gap {} ms",
+                    surface.shown,
+                    surface.discarded,
+                    surface.longest_shown_gap.as_millis()
+                ),
                 format!("audio: {}", or_none(&state.audio)),
                 format!("subtitles: {}", or_none(&state.subtitle)),
             ])
@@ -323,7 +329,8 @@ impl Render for PlayerView {
             .on_action(|_: &Quit, _, cx| cx.quit())
             .size_full()
             .relative()
-            .bg(gpui::black())
+            // A background would hide a video that sits below gpui's content.
+            .when(video.is_none(), |root| root.bg(gpui::black()))
             .children(video)
             .children(error)
             .children(self.show_stats.then(|| self.render_stats()))
@@ -354,11 +361,14 @@ async fn stress_test(
                 let after = view.with_surface(Surface::stats).unwrap_or_default();
                 eprintln!(
                     "{name}: {} drawn, {} skipped, longest gap {} ms, slowest frame {} ms, \
-                 window {} by {}, {}",
+                 {} shown, {} discarded, longest gap on screen {} ms, window {} by {}, {}",
                     after.drawn - before.drawn,
                     after.skipped - before.skipped,
                     after.longest_gap.as_millis(),
                     after.slowest_frame.as_millis(),
+                    after.shown - before.shown,
+                    after.discarded - before.discarded,
+                    after.longest_shown_gap.as_millis(),
                     window.bounds().size.width,
                     window.bounds().size.height,
                     if window.is_window_active() {
@@ -484,7 +494,15 @@ fn main() -> ExitCode {
             }
         })
         .detach();
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
+        cx.on_window_closed({
+            let playback = playback.clone();
+            move |cx, _| {
+                // `on_app_quit` comes too late: gpui destroys the window first.
+                shut_down(&playback);
+                cx.quit();
+            }
+        })
+        .detach();
         cx.bind_keys([
             KeyBinding::new("space", TogglePause, None),
             KeyBinding::new("left", SeekBack, None),
@@ -502,6 +520,12 @@ fn main() -> ExitCode {
             // Video plays on while the window is unfocused, and so must the
             // controls over it.
             inactive_frame_interval: None,
+            // On Linux the video shows through the window. macOS cuts a hole.
+            window_background: if cfg!(target_os = "linux") {
+                WindowBackgroundAppearance::Transparent
+            } else {
+                WindowBackgroundAppearance::Opaque
+            },
             ..Default::default()
         };
         let opened = cx.open_window(options, move |window, cx| {

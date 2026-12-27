@@ -1,0 +1,674 @@
+//! Linux: mpv's OpenGL render API into a Wayland subsurface that sits below
+//! gpui's transparent window.
+//!
+//! gpui's thread owns the subsurface's position. The render thread owns EGL,
+//! mpv's render context and every commit of the video. The subsurface is
+//! desynchronized, so video frames reach the screen without waiting for gpui.
+
+use super::Stats;
+use crate::{
+    ffi::{self, OpenGlFbo, OpenGlInitParams, RenderContext, RenderParam},
+    player::{Core, Starter},
+};
+use anyhow::{Context as _, Result, anyhow, bail};
+use gpui::{App, Bounds, IntoElement, Pixels, Styled, Window, canvas};
+use khronos_egl as egl;
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+use std::{
+    ffi::{CStr, c_char, c_int, c_void},
+    ptr,
+    sync::{
+        Arc, Condvar, Mutex,
+        mpsc::{self, Receiver},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use wayland_backend::client::{Backend, ObjectId};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
+    globals::{GlobalListContents, registry_queue_init},
+    protocol::{
+        wl_compositor::WlCompositor, wl_region::WlRegion, wl_registry::WlRegistry,
+        wl_subcompositor::WlSubcompositor, wl_subsurface::WlSubsurface, wl_surface::WlSurface,
+    },
+};
+use wayland_egl::WlEglSurface;
+use wayland_protocols::wp::{
+    presentation_time::client::{
+        wp_presentation::WpPresentation,
+        wp_presentation_feedback::{self, WpPresentationFeedback},
+    },
+    viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
+};
+
+type Egl = egl::DynamicInstance<egl::EGL1_5>;
+
+const EGL_PLATFORM_WAYLAND: egl::Enum = 0x31D8;
+
+/// Areas this thin are layout leftovers. A zero-sized viewport would even be a
+/// protocol error, which ends gpui's connection.
+const HIDDEN_BELOW: i32 = 3;
+
+/// Where the video goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Geometry {
+    /// In logical pixels, relative to gpui's surface.
+    position: (i32, i32),
+    /// In logical pixels.
+    size: (i32, i32),
+    /// In physical pixels.
+    buffer: (i32, i32),
+}
+
+impl Geometry {
+    /// Rounds outward, so that no gap can open at the edges.
+    fn new(bounds: Bounds<Pixels>, scale: f32) -> Self {
+        let (left, top) = (
+            f32::from(bounds.left()).floor(),
+            f32::from(bounds.top()).floor(),
+        );
+        let (width, height) = (
+            f32::from(bounds.right()).ceil() - left,
+            f32::from(bounds.bottom()).ceil() - top,
+        );
+        Self {
+            position: (left as i32, top as i32),
+            size: (width as i32, height as i32),
+            buffer: (
+                (width * scale).round() as i32,
+                (height * scale).round() as i32,
+            ),
+        }
+    }
+
+    fn is_hidden(&self) -> bool {
+        self.size.0 < HIDDEN_BELOW || self.size.1 < HIDDEN_BELOW
+    }
+}
+
+/// What the render thread has to look at when it wakes up.
+#[derive(Default)]
+struct Requests {
+    frame: bool,
+    stop: bool,
+    geometry: Option<Geometry>,
+}
+
+#[derive(Default)]
+struct Timing {
+    stats: Stats,
+    last_drawn: Option<Instant>,
+    /// When the last new frame reached the screen, on the compositor's clock.
+    last_shown: Option<Duration>,
+}
+
+#[derive(Default)]
+struct Shared {
+    requests: Mutex<Requests>,
+    requested: Condvar,
+    timing: Mutex<Timing>,
+}
+
+impl Shared {
+    fn request(&self, change: impl FnOnce(&mut Requests)) {
+        change(&mut self.requests.lock().unwrap());
+        self.requested.notify_one();
+    }
+}
+
+impl Timing {
+    fn drawn(&mut self, started: Instant, is_new: bool) {
+        let now = Instant::now();
+        self.stats.slowest_frame = self.stats.slowest_frame.max(now - started);
+        if !is_new {
+            return;
+        }
+        self.stats.drawn += 1;
+        if let Some(last) = self.last_drawn.replace(now)
+            && now - last > self.stats.longest_gap
+        {
+            self.stats.longest_gap = now - last;
+            self.stats.longest_gap_frame = self.stats.drawn;
+        }
+    }
+}
+
+/// Receives the Wayland events of our own queue.
+struct Events(Arc<Shared>);
+
+impl Dispatch<WlRegistry, GlobalListContents> for Events {
+    fn event(
+        _: &mut Self,
+        _: &WlRegistry,
+        _: <WlRegistry as Proxy>::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+/// The user data says whether the commit held a new frame, and not a redraw.
+impl Dispatch<WpPresentationFeedback, bool> for Events {
+    fn event(
+        events: &mut Self,
+        _: &WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        is_new: &bool,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if !is_new {
+            return;
+        }
+        let mut timing = events.0.timing.lock().unwrap();
+        match event {
+            wp_presentation_feedback::Event::Presented {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+                ..
+            } => {
+                let seconds = u64::from(tv_sec_hi) << 32 | u64::from(tv_sec_lo);
+                let now = Duration::new(seconds, tv_nsec);
+                timing.stats.shown += 1;
+                if let Some(last) = timing.last_shown.replace(now) {
+                    let gap = now.saturating_sub(last);
+                    timing.stats.longest_shown_gap = timing.stats.longest_shown_gap.max(gap);
+                }
+            }
+            wp_presentation_feedback::Event::Discarded => timing.stats.discarded += 1,
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(Events: WlCompositor);
+delegate_noop!(Events: WlSubcompositor);
+delegate_noop!(Events: WlSubsurface);
+delegate_noop!(Events: WlRegion);
+delegate_noop!(Events: WpViewporter);
+delegate_noop!(Events: WpViewport);
+delegate_noop!(Events: ignore WlSurface);
+delegate_noop!(Events: ignore WpPresentation);
+
+/// The video's Wayland objects.
+struct Video {
+    connection: Connection,
+    queue: EventQueue<Events>,
+    surface: WlSurface,
+    subsurface: WlSubsurface,
+    viewport: WpViewport,
+    presentation: WpPresentation,
+}
+
+impl Video {
+    /// # Safety
+    ///
+    /// `display` and `parent` must be gpui's live `wl_display` and `wl_surface`.
+    /// The display must outlive the result.
+    unsafe fn new(display: *mut c_void, parent: *mut c_void) -> Result<Self> {
+        // SAFETY: The caller guarantees a live display that outlives this. A
+        // foreign backend never closes it.
+        let backend = unsafe { Backend::from_foreign_display(display.cast()) };
+        let connection = Connection::from_backend(backend);
+        // SAFETY: The caller guarantees a live `wl_surface`.
+        let parent = unsafe { ObjectId::from_ptr(WlSurface::interface(), parent.cast()) }?;
+        let parent = WlSurface::from_id(&connection, parent)?;
+
+        let (globals, queue) = registry_queue_init::<Events>(&connection)?;
+        let handle = queue.handle();
+        let compositor: WlCompositor = globals.bind(&handle, 4..=6, ())?;
+        let subcompositor: WlSubcompositor = globals.bind(&handle, 1..=1, ())?;
+        let viewporter: WpViewporter = globals.bind(&handle, 1..=1, ())?;
+        let presentation: WpPresentation = globals.bind(&handle, 1..=1, ())?;
+
+        let surface = compositor.create_surface(&handle, ());
+        let subsurface = subcompositor.get_subsurface(&surface, &parent, &handle, ());
+        subsurface.place_below(&parent);
+        subsurface.set_desync();
+        // Leaves the mouse to gpui.
+        let nothing = compositor.create_region(&handle, ());
+        surface.set_input_region(Some(&nothing));
+        nothing.destroy();
+        let viewport = viewporter.get_viewport(&surface, &handle, ());
+        viewporter.destroy();
+        Ok(Self {
+            connection,
+            queue,
+            surface,
+            subsurface,
+            viewport,
+            presentation,
+        })
+    }
+}
+
+impl Drop for Video {
+    fn drop(&mut self) {
+        self.viewport.destroy();
+        self.subsurface.destroy();
+        self.surface.destroy();
+        self.presentation.destroy();
+        self.connection.flush().ok();
+    }
+}
+
+/// An OpenGL context that draws into the video surface.
+struct Gl {
+    egl: Egl,
+    display: egl::Display,
+    context: egl::Context,
+    surface: egl::Surface,
+    window: WlEglSurface,
+}
+
+impl Gl {
+    /// Makes the context current on this thread.
+    ///
+    /// # Safety
+    ///
+    /// `display` must be the live `wl_display` that `surface` belongs to, and
+    /// both must outlive the result.
+    unsafe fn new(display: *mut c_void, surface: &WlSurface, size: (i32, i32)) -> Result<Self> {
+        // SAFETY: Loading the system's EGL library has no preconditions.
+        let egl = unsafe { Egl::load_required() }.map_err(|e| anyhow!("no EGL 1.5: {e}"))?;
+        // SAFETY: The caller guarantees a live `wl_display`.
+        let display = unsafe {
+            egl.get_platform_display(EGL_PLATFORM_WAYLAND, display, &[egl::ATTRIB_NONE])
+        }?;
+        egl.initialize(display)?;
+        egl.bind_api(egl::OPENGL_API)?;
+
+        let attributes = [
+            egl::SURFACE_TYPE,
+            egl::WINDOW_BIT,
+            egl::RENDERABLE_TYPE,
+            egl::OPENGL_BIT,
+            egl::RED_SIZE,
+            8,
+            egl::GREEN_SIZE,
+            8,
+            egl::BLUE_SIZE,
+            8,
+            egl::NONE,
+        ];
+        let mut configs = Vec::with_capacity(64);
+        egl.choose_config(display, &attributes, &mut configs)?;
+        // Exactly 8 bits and no alpha: EGL lists deeper formats first, and the
+        // compositor would blend a surface that has an alpha channel.
+        let has = |config, name, bits| {
+            egl.get_config_attrib(display, config, name)
+                .is_ok_and(|found| found == bits)
+        };
+        let config = configs
+            .iter()
+            .copied()
+            .find(|&config| has(config, egl::RED_SIZE, 8) && has(config, egl::ALPHA_SIZE, 0))
+            .context("EGL has no opaque 8-bit OpenGL format")?;
+        let version = [
+            egl::CONTEXT_MAJOR_VERSION,
+            3,
+            egl::CONTEXT_MINOR_VERSION,
+            3,
+            egl::NONE,
+        ];
+        let context = egl.create_context(display, config, None, &version)?;
+        let window = WlEglSurface::new(surface.id(), size.0, size.1)?;
+        // SAFETY: `window` is a live `wl_egl_window`, which is what the
+        // Wayland platform expects. `Drop` destroys the EGL surface first.
+        let surface = unsafe {
+            egl.create_platform_window_surface(
+                display,
+                config,
+                window.ptr().cast_mut(),
+                &[egl::ATTRIB_NONE],
+            )
+        }?;
+        egl.make_current(display, Some(surface), Some(surface), Some(context))?;
+        // mpv paces the frames. Waiting for the compositor as well would stall
+        // this thread whenever the window is out of view.
+        egl.swap_interval(display, 0)?;
+        Ok(Self {
+            egl,
+            display,
+            context,
+            surface,
+            window,
+        })
+    }
+}
+
+impl Drop for Gl {
+    fn drop(&mut self) {
+        // Nothing useful can be done about an error here. The display is not
+        // terminated, as EGL shares it with every other user of `wl_display`.
+        self.egl.make_current(self.display, None, None, None).ok();
+        self.egl.destroy_surface(self.display, self.surface).ok();
+        self.egl.destroy_context(self.display, self.context).ok();
+        self.egl.release_thread().ok();
+    }
+}
+
+unsafe extern "C" fn get_proc_address(egl: *mut c_void, name: *const c_char) -> *mut c_void {
+    // SAFETY: `create_mpv_context` passes a live `Egl`, and mpv a
+    // NUL-terminated name.
+    let (egl, name) = unsafe { (&*egl.cast::<Egl>(), CStr::from_ptr(name)) };
+    name.to_str()
+        .ok()
+        .and_then(|name| egl.get_proc_address(name))
+        .map_or(ptr::null_mut(), |function| function as *mut c_void)
+}
+
+/// mpv's update callback. It must not call libmpv.
+unsafe extern "C" fn frame_is_due(shared: *mut c_void) {
+    // SAFETY: `Renderer` keeps the value alive for as long as the callback is set.
+    let shared = unsafe { &*shared.cast::<Shared>() };
+    shared.request(|requests| requests.frame = true);
+}
+
+/// mpv's render context. The fields drop in order: the context first, then EGL.
+struct Renderer {
+    mpv: MpvContext,
+    gl: Gl,
+}
+
+struct MpvContext {
+    core: Arc<Core>,
+    context: *mut RenderContext,
+    /// The update callback points to this.
+    _shared: Arc<Shared>,
+}
+
+impl MpvContext {
+    /// Needs `gl`'s context to be current, now and for every later use.
+    fn new(core: Arc<Core>, gl: &Gl, wl_display: *mut c_void, shared: Arc<Shared>) -> Result<Self> {
+        let mut init = OpenGlInitParams {
+            get_proc_address,
+            get_proc_address_ctx: ptr::from_ref(&gl.egl).cast_mut().cast(),
+        };
+        let mut params = [
+            RenderParam {
+                kind: ffi::RENDER_PARAM_API_TYPE,
+                data: c"opengl".as_ptr().cast_mut().cast(),
+            },
+            RenderParam::new(ffi::RENDER_PARAM_OPENGL_INIT_PARAMS, &mut init),
+            // VA-API needs it to share its frames with OpenGL.
+            RenderParam {
+                kind: ffi::RENDER_PARAM_WL_DISPLAY,
+                data: wl_display,
+            },
+            RenderParam::END,
+        ];
+        let mut context = ptr::null_mut();
+        // SAFETY: The handle is live and has no render context yet. mpv looks
+        // functions up during this call only, while `gl` is borrowed.
+        let status = unsafe {
+            (core.api.render_context_create)(&mut context, core.handle, params.as_mut_ptr())
+        };
+        core.api
+            .check(status)
+            .context("mpv could not start its OpenGL renderer")?;
+        // SAFETY: The context is live, and `_shared` outlives it.
+        unsafe {
+            (core.api.render_context_set_update_callback)(
+                context,
+                Some(frame_is_due),
+                Arc::as_ptr(&shared).cast_mut().cast(),
+            );
+        }
+        Ok(Self {
+            core,
+            context,
+            _shared: shared,
+        })
+    }
+
+    fn has_new_frame(&self) -> bool {
+        // SAFETY: The context is live, and only the render thread uses it.
+        let flags = unsafe { (self.core.api.render_context_update)(self.context) };
+        flags & ffi::RENDER_UPDATE_FRAME != 0
+    }
+
+    fn render(&self, params: &mut [RenderParam]) {
+        // SAFETY: As above. The callers end the list with `END`.
+        unsafe { (self.core.api.render_context_render)(self.context, params.as_mut_ptr()) };
+    }
+
+    fn draw(&self, size: (i32, i32)) {
+        let mut target = OpenGlFbo {
+            fbo: 0,
+            w: size.0,
+            h: size.1,
+            internal_format: 0,
+        };
+        let (mut flip, mut depth, mut block) = (1, 8 as c_int, 0 as c_int);
+        self.render(&mut [
+            RenderParam::new(ffi::RENDER_PARAM_OPENGL_FBO, &mut target),
+            RenderParam::new::<c_int>(ffi::RENDER_PARAM_FLIP_Y, &mut flip),
+            RenderParam::new(ffi::RENDER_PARAM_DEPTH, &mut depth),
+            RenderParam::new(ffi::RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &mut block),
+            RenderParam::END,
+        ]);
+    }
+
+    /// Takes the frame without drawing it, which keeps mpv on time.
+    fn skip(&self) {
+        let mut skip: c_int = 1;
+        self.render(&mut [
+            RenderParam::new(ffi::RENDER_PARAM_SKIP_RENDERING, &mut skip),
+            RenderParam::END,
+        ]);
+    }
+
+    /// Without this, mpv holds the next frame back for up to 200 ms.
+    fn report_swap(&self) {
+        // SAFETY: As above.
+        unsafe { (self.core.api.render_context_report_swap)(self.context) };
+    }
+}
+
+impl Drop for MpvContext {
+    fn drop(&mut self) {
+        // SAFETY: The context is live and freed once. The OpenGL context is
+        // still current, as `Renderer` drops it later.
+        unsafe { (self.core.api.render_context_free)(self.context) };
+    }
+}
+
+/// gpui's `wl_display`, for the render thread.
+struct DisplayPointer(*mut c_void);
+
+// SAFETY: libwayland's display is made for use from several threads, and gpui
+// disconnects it only after `Surface::shut_down`.
+unsafe impl Send for DisplayPointer {}
+
+pub struct Surface {
+    shared: Arc<Shared>,
+    subsurface: WlSubsurface,
+    finished: Receiver<()>,
+}
+
+impl Surface {
+    pub fn attach(
+        core: Arc<Core>,
+        starter: Starter,
+        window: &mut Window,
+        _: &mut App,
+    ) -> Result<Self> {
+        let handles = (
+            HasDisplayHandle::display_handle(window)?.as_raw(),
+            HasWindowHandle::window_handle(window)?.as_raw(),
+        );
+        let (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(parent)) = handles else {
+            bail!("the window is not a Wayland window");
+        };
+        let display = DisplayPointer(display.display.as_ptr());
+        let shared = Arc::new(Shared::default());
+        // SAFETY: gpui just gave us both. It disconnects the display only
+        // after the app has shut this surface down.
+        let video = unsafe { Video::new(display.0, parent.surface.as_ptr()) }?;
+        let subsurface = video.subsurface.clone();
+
+        let (finish, finished) = mpsc::channel();
+        thread::Builder::new().name("mpv-render".into()).spawn({
+            let shared = shared.clone();
+            move || {
+                if let Err(error) = render(core, starter, &display, video, &shared) {
+                    eprintln!("video: {error:#}");
+                }
+                finish.send(()).ok();
+            }
+        })?;
+        Ok(Self {
+            shared,
+            subsurface,
+            finished,
+        })
+    }
+
+    /// An empty area that the video shows through.
+    pub fn element(&self) -> impl IntoElement + use<> {
+        let (shared, subsurface) = (self.shared.clone(), self.subsurface.clone());
+        canvas(
+            |_, _, _| {},
+            move |bounds, (), window, _| {
+                let geometry = Geometry::new(bounds, window.scale_factor());
+                if shared.requests.lock().unwrap().geometry == Some(geometry) {
+                    return;
+                }
+                // Takes effect with gpui's next commit, which ends this frame.
+                subsurface.set_position(geometry.position.0, geometry.position.1);
+                shared.request(|requests| requests.geometry = Some(geometry));
+            },
+        )
+        .absolute()
+        .size_full()
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.shared.timing.lock().unwrap().stats
+    }
+
+    /// Starts the longest gaps and the slowest frame over.
+    pub fn reset_timing(&self) {
+        let mut timing = self.shared.timing.lock().unwrap();
+        timing.stats.longest_gap = Duration::ZERO;
+        timing.stats.longest_shown_gap = Duration::ZERO;
+        timing.stats.slowest_frame = Duration::ZERO;
+        timing.last_drawn = None;
+        timing.last_shown = None;
+    }
+
+    /// Reports whether the render thread finished within `timeout`.
+    pub fn shut_down(self, timeout: Duration) -> bool {
+        self.shared.request(|requests| requests.stop = true);
+        self.finished.recv_timeout(timeout).is_ok()
+    }
+}
+
+/// The render thread. `video` drops last, after EGL has let go of its surface.
+fn render(
+    core: Arc<Core>,
+    starter: Starter,
+    display: &DisplayPointer,
+    mut video: Video,
+    shared: &Arc<Shared>,
+) -> Result<()> {
+    let mut events = Events(shared.clone());
+    let handle = video.queue.handle();
+
+    // EGL starts at the right size, so it has to wait for gpui's first layout.
+    let mut starter = Some(starter);
+    let mut renderer: Option<Renderer> = None;
+    let mut current: Option<Geometry> = None;
+    loop {
+        let (frame, geometry) = {
+            let requests = shared.requests.lock().unwrap();
+            let mut requests = shared
+                .requested
+                .wait_while(requests, |r| !r.stop && !r.frame && r.geometry == current)
+                .unwrap();
+            if requests.stop {
+                break;
+            }
+            (std::mem::take(&mut requests.frame), requests.geometry)
+        };
+        let Some(geometry) = geometry else { continue };
+        let resized = current.replace(geometry) != Some(geometry);
+        let hidden = geometry.is_hidden();
+
+        if renderer.is_none() {
+            // SAFETY: gpui's display outlives this thread, and `video`, which
+            // owns the surface, outlives `renderer`.
+            let gl = unsafe {
+                Gl::new(
+                    display.0,
+                    &video.surface,
+                    (geometry.buffer.0.max(1), geometry.buffer.1.max(1)),
+                )
+            }?;
+            let mpv = MpvContext::new(core.clone(), &gl, display.0, shared.clone())?;
+            renderer = Some(Renderer { mpv, gl });
+            // mpv would open a window of its own if a file loaded earlier.
+            if let Some(starter) = starter.take() {
+                starter.start();
+            }
+        }
+        let Some(Renderer { mpv, gl }) = &renderer else {
+            continue;
+        };
+
+        if resized && hidden {
+            video.surface.attach(None, 0, 0);
+            video.surface.commit();
+            video.connection.flush().ok();
+        } else if resized {
+            gl.window.resize(geometry.buffer.0, geometry.buffer.1, 0, 0);
+            video
+                .viewport
+                .set_destination(geometry.size.0, geometry.size.1);
+        }
+
+        let is_new = frame && mpv.has_new_frame();
+        if hidden {
+            if is_new {
+                mpv.skip();
+                mpv.report_swap();
+                shared.timing.lock().unwrap().stats.skipped += 1;
+            }
+            continue;
+        }
+        if !is_new && !resized {
+            continue;
+        }
+        let started = Instant::now();
+        mpv.draw(geometry.buffer);
+        // Applies to the commit that the swap makes.
+        video.presentation.feedback(&video.surface, &handle, is_new);
+        gl.egl.swap_buffers(gl.display, gl.surface)?;
+        if is_new {
+            mpv.report_swap();
+        }
+        shared.timing.lock().unwrap().drawn(started, is_new);
+        // gpui's event loop reads the socket for every queue, ours included.
+        video.queue.dispatch_pending(&mut events)?;
+    }
+
+    drop(renderer);
+    let stats = shared.timing.lock().unwrap().stats;
+    eprintln!(
+        "video: {} frames drawn, {} skipped, longest gap {} ms (before frame {}), \
+         slowest frame {} ms; {} shown, {} discarded, longest gap on screen {} ms",
+        stats.drawn,
+        stats.skipped,
+        stats.longest_gap.as_millis(),
+        stats.longest_gap_frame,
+        stats.slowest_frame.as_millis(),
+        stats.shown,
+        stats.discarded,
+        stats.longest_shown_gap.as_millis(),
+    );
+    Ok(())
+}
