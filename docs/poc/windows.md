@@ -29,8 +29,9 @@ Both ran Windows 11 build 26200, the same mpv development build
 ## Results
 
 "Measured" means counted by PresentMon 2.6.1, mpv or Windows on the PC.
-"Screenshot" means checked in screenshots of the virtual machine. **Nobody has
-confirmed the picture by eye on Windows.**
+"Screenshot" means checked in screenshots of the virtual machine. A person who
+used the player on the PC noticed nothing wrong, but did not go through the
+checks one by one.
 
 | # | Test | Result |
 |---|---|---|
@@ -69,7 +70,7 @@ Per file, on the PC, from 4 s after the start:
   stopped, which this does not explain.
 
 The likely cause is that mouse movement makes gpui redraw, and those redraws
-disturb the video. **This is not proven:** nobody recorded what was done or seen,
+disturb the video. **This is not proven:** the input was not recorded in detail,
 and PresentMon may count wrongly while Windows switches between the two ways.
 A repeat with scripted mouse movement would settle it. If it is confirmed, first
 try limiting how often the interface redraws, then route B.
@@ -90,8 +91,8 @@ try limiting how often the interface redraws, then route B.
 
 - The open problem above, and everything marked as not tested or not confirmed.
 - Unfocused resizing. The script's helper window did not take the focus.
-- Recovery after the graphics device is lost. gpui-fast then makes a new visual,
-  and the player does not yet attach the swapchain to it.
+- Recovery after the graphics device is lost. The library attaches the swapchain
+  to gpui-fast's new visual, but that has not been tried, nor how mpv reacts.
 - Whether the video and the controls resize in the same frame.
 - Route B, the Direct3D 11 render API, which was not tried.
 - AMD and Intel GPUs, and memory over a long playback.

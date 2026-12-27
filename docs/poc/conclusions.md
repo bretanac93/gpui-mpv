@@ -34,7 +34,7 @@ Windows count frames that reached the screen.
 - **Linux: works** on Hyprland with NVIDIA. GNOME, KDE, AMD and Intel are untested.
 - **Windows: works, with limits.** Frames were lost while the PC was being used,
   probably because gpui's redraws disturb the video. The cause is not proven,
-  and nobody confirmed the picture by eye.
+  and the person using it did not notice.
 
 ## Approach per system
 
@@ -86,7 +86,7 @@ about gpui. Keeping them that way makes a later split cheap.
 1. Repeat steady playback on Windows with scripted mouse movement. If frames are
    lost, limit how often the interface redraws, then try route B.
 2. Finish the Windows checks: by eye, scaling, audio and `Ctrl+C`.
-3. Attach the video again after Windows loses the graphics device.
+3. Try recovery after Windows loses the graphics device.
 4. Run tests 3, 4, 5 and 9 again on macOS.
 5. Try GNOME, KDE, and AMD or Intel GPUs.
 6. Decide how apps get libmpv. Whether a build is GPL or LGPL matters to
