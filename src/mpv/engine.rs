@@ -681,9 +681,11 @@ mod tests {
         link.load(&"media/tracks-1080p60.mkv".into()).unwrap();
         thread::sleep(Duration::from_millis(300));
         assert_eq!(link.state().duration, None, "loaded before the surface");
+        assert!(link.state().loading);
         link.surface_ready();
         wait_for(&engine, "playback", |s| s.position > Some(0.2));
         let state = link.state();
+        assert!(!state.loading);
         assert_eq!(selected(&state, TrackKind::Audio), Some(1));
         let audio = state.tracks_of(TrackKind::Audio);
         let languages: Vec<_> = audio.map(|t| t.language.as_deref()).collect();

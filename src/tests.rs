@@ -163,7 +163,6 @@ fn views_and_subscribers_hear_of_changes(cx: &mut TestAppContext) {
         player.pause();
         player.load(Source::new(TRACKS).start(12.)).unwrap();
     });
-    wait_for(&player, cx, "loading", |s| s.loading);
     wait_for(&player, cx, "a paused start at 12 s", |s| {
         s.paused && !s.loading && s.position.is_some_and(|p| (p - 12.).abs() < 0.3)
     });
