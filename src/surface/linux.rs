@@ -40,6 +40,10 @@ use wayland_client::{
 };
 use wayland_egl::WlEglSurface;
 use wayland_protocols::wp::{
+    idle_inhibit::zv1::client::{
+        zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1,
+        zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
+    },
     presentation_time::client::{
         wp_presentation::WpPresentation,
         wp_presentation_feedback::{self, WpPresentationFeedback},
@@ -210,6 +214,8 @@ delegate_noop!(Events: WlSubsurface);
 delegate_noop!(Events: WlRegion);
 delegate_noop!(Events: WpViewporter);
 delegate_noop!(Events: WpViewport);
+delegate_noop!(Events: ZwpIdleInhibitManagerV1);
+delegate_noop!(Events: ZwpIdleInhibitorV1);
 delegate_noop!(Events: ignore WlSurface);
 delegate_noop!(Events: ignore WpPresentation);
 
@@ -221,6 +227,8 @@ struct Video {
     subsurface: WlSubsurface,
     viewport: WpViewport,
     presentation: WpPresentation,
+    /// Not every compositor has it.
+    idle: Option<ZwpIdleInhibitManagerV1>,
 }
 
 impl Video {
@@ -244,6 +252,11 @@ impl Video {
         let viewporter: WpViewporter = globals.bind(&handle, 1..=1, ())?;
         let presentation: WpPresentation = globals.bind(&handle, 1..=1, ())?;
 
+        let idle = globals.bind(&handle, 1..=1, ()).ok();
+        if idle.is_none() {
+            log::warn!("the compositor has no idle-inhibit protocol, so the display may turn off");
+        }
+
         let surface = compositor.create_surface(&handle, ());
         let subsurface = subcompositor.get_subsurface(&surface, &parent, &handle, ());
         subsurface.place_below(&parent);
@@ -261,6 +274,7 @@ impl Video {
             subsurface,
             viewport,
             presentation,
+            idle,
         })
     }
 }
@@ -271,6 +285,9 @@ impl Drop for Video {
         self.subsurface.destroy();
         self.surface.destroy();
         self.presentation.destroy();
+        if let Some(idle) = &self.idle {
+            idle.destroy();
+        }
         self.connection.flush().ok();
     }
 }
@@ -529,7 +546,36 @@ impl Placed for Placement {
     }
 }
 
+/// Asks the compositor to keep the display on, which it does only while the
+/// video is visible.
+struct Awake {
+    manager: ZwpIdleInhibitManagerV1,
+    surface: WlSurface,
+    queue: QueueHandle<Events>,
+    connection: Connection,
+    inhibitor: Option<ZwpIdleInhibitorV1>,
+}
+
+impl Awake {
+    fn set(&mut self, awake: bool) {
+        if awake == self.inhibitor.is_some() {
+            return;
+        }
+        match self.inhibitor.take() {
+            Some(inhibitor) => inhibitor.destroy(),
+            None => {
+                let inhibitor = self
+                    .manager
+                    .create_inhibitor(&self.surface, &self.queue, ());
+                self.inhibitor = Some(inhibitor);
+            }
+        }
+        self.connection.flush().ok();
+    }
+}
+
 pub struct Surface {
+    awake: Option<Awake>,
     shared: Arc<Shared>,
     placement: Rc<Placement>,
     owner: Owner,
@@ -554,6 +600,14 @@ impl Surface {
         // The video is below the window, so the window has to let it through.
         window.set_background_appearance(WindowBackgroundAppearance::Transparent);
 
+        let awake = video.idle.clone().map(|manager| Awake {
+            manager,
+            surface: video.surface.clone(),
+            queue: video.queue.handle(),
+            connection: video.connection.clone(),
+            inhibitor: None,
+        });
+
         let (finish, finished) = mpsc::channel();
         thread::Builder::new().name("mpv-render".into()).spawn({
             let shared = shared.clone();
@@ -565,6 +619,7 @@ impl Surface {
             }
         })?;
         Ok(Self {
+            awake,
             placement: Rc::new(Placement {
                 shared: shared.clone(),
                 subsurface,
@@ -584,6 +639,12 @@ impl Surface {
         self.shared.showing.load(Ordering::Relaxed)
     }
 
+    pub fn keep_awake(&mut self, awake: bool) {
+        if let Some(control) = &mut self.awake {
+            control.set(awake);
+        }
+    }
+
     pub fn stats(&self) -> PresentationStats {
         self.shared.timing.lock().unwrap().stats
     }
@@ -599,7 +660,9 @@ impl Surface {
     }
 
     /// Reports whether the render thread finished within `timeout`.
-    pub fn shut_down(self, timeout: Duration) -> bool {
+    pub fn shut_down(mut self, timeout: Duration) -> bool {
+        // Before the video surface goes, which it belongs to.
+        self.keep_awake(false);
         self.shared.request(|requests| requests.stop = true);
         self.finished.recv_timeout(timeout).is_ok()
     }

@@ -24,9 +24,10 @@ use gpui::{App, EntityId, IntoElement, NativeView, Window};
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Retained, autoreleasepool},
+    runtime::{NSObjectProtocol, ProtocolObject},
 };
 use objc2_app_kit::NSView;
-use objc2_foundation::NSRect;
+use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSRect, ns_string};
 use objc2_quartz_core::{CAOpenGLLayer, CATransaction};
 use std::{
     ffi::{c_char, c_int, c_void},
@@ -406,7 +407,31 @@ enum Wake {
     Stop,
 }
 
+/// Keeps the display on until it is dropped. gpui's own guard only keeps the
+/// system from sleeping.
+struct Awake(Retained<ProtocolObject<dyn NSObjectProtocol>>);
+
+impl Awake {
+    fn new() -> Self {
+        let options =
+            NSActivityOptions::UserInitiated | NSActivityOptions::IdleDisplaySleepDisabled;
+        Self(
+            NSProcessInfo::processInfo()
+                .beginActivityWithOptions_reason(options, ns_string!("Playing video")),
+        )
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        // SAFETY: The activity came from `beginActivityWithOptions_reason`, and
+        // ends once.
+        unsafe { NSProcessInfo::processInfo().endActivity(&self.0) };
+    }
+}
+
 pub struct Surface {
+    awake: Option<Awake>,
     view: NativeView,
     renderer: Arc<Renderer>,
     wake: SyncSender<Wake>,
@@ -441,6 +466,7 @@ impl Surface {
             }
         })?;
         Ok(Self {
+            awake: None,
             view,
             renderer,
             wake,
@@ -456,6 +482,10 @@ impl Surface {
     /// gpui cuts a hole for the view through whatever is behind it.
     pub fn shows_through_window(&self) -> bool {
         false
+    }
+
+    pub fn keep_awake(&mut self, awake: bool) {
+        self.awake = awake.then(Awake::new);
     }
 
     pub fn stats(&self) -> PresentationStats {

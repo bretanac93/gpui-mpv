@@ -10,11 +10,42 @@ use anyhow::{Result, anyhow};
 use gpui::{App, Bounds, EntityId, IntoElement, Pixels, Window, WindowCompositionSurface};
 use std::{any::Any, cell::Cell, rc::Rc, time::Duration};
 use windows::{
-    Win32::Graphics::DirectComposition::IDCompositionVisual,
-    core::{IUnknown, Interface},
+    Win32::{
+        Foundation::HANDLE,
+        Graphics::DirectComposition::IDCompositionVisual,
+        System::{
+            Power::{PowerCreateRequest, PowerRequestDisplayRequired, PowerSetRequest},
+            Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0},
+        },
+    },
+    core::{IUnknown, Interface, Owned, PWSTR, w},
 };
 
+/// Keeps the display on until it is dropped, which closes the request. gpui's own
+/// guard only keeps the system from sleeping.
+struct Awake(#[expect(dead_code, reason = "only held")] Owned<HANDLE>);
+
+impl Awake {
+    fn new() -> Result<Self> {
+        let context = REASON_CONTEXT {
+            Version: 0,
+            Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+            Reason: REASON_CONTEXT_0 {
+                SimpleReasonString: PWSTR(w!("Playing video").as_ptr().cast_mut()),
+            },
+        };
+        // SAFETY: The context is valid, and its text is a constant that Windows
+        // only reads. The handle is ours to close.
+        unsafe {
+            let request = Owned::new(PowerCreateRequest(&context)?);
+            PowerSetRequest(*request, PowerRequestDisplayRequired)?;
+            Ok(Self(request))
+        }
+    }
+}
+
 pub struct Surface {
+    awake: Option<Awake>,
     inner: Rc<Inner>,
     owner: Owner,
 }
@@ -42,6 +73,7 @@ impl Surface {
         }))?;
         link.surface_ready();
         Ok(Self {
+            awake: None,
             inner: Rc::new(Inner {
                 surface,
                 link,
@@ -59,6 +91,14 @@ impl Surface {
     /// The visual is above whatever gpui paints there.
     pub fn shows_through_window(&self) -> bool {
         false
+    }
+
+    pub fn keep_awake(&mut self, awake: bool) {
+        self.awake = awake
+            .then(Awake::new)
+            .transpose()
+            .inspect_err(|error| log::warn!("the display may turn off: {error:#}"))
+            .unwrap_or_default();
     }
 
     /// mpv presents by itself, so nothing is counted here.

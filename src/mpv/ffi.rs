@@ -12,9 +12,11 @@ use std::ffi::{CStr, c_char, c_double, c_int, c_ulong, c_void};
 const MINIMUM_API: (c_ulong, c_ulong) = (2, 6);
 
 pub const EVENT_SHUTDOWN: c_int = 1;
+pub const EVENT_COMMAND_REPLY: c_int = 5;
 pub const EVENT_END_FILE: c_int = 7;
 pub const EVENT_FILE_LOADED: c_int = 8;
 
+pub const END_FILE_REASON_STOP: c_int = 2;
 pub const END_FILE_REASON_ERROR: c_int = 4;
 
 pub const RENDER_PARAM_INVALID: c_int = 0;
@@ -128,6 +130,8 @@ api! {
     set_option_string = "mpv_set_option_string":
         fn(*mut Handle, *const c_char, *const c_char) -> c_int;
     command = "mpv_command": fn(*mut Handle, *mut *const c_char) -> c_int;
+    command_async = "mpv_command_async":
+        fn(*mut Handle, u64, *mut *const c_char) -> c_int;
     get_property_string = "mpv_get_property_string":
         fn(*mut Handle, *const c_char) -> *mut c_char;
     wait_event = "mpv_wait_event": fn(*mut Handle, c_double) -> *mut Event;

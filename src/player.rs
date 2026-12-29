@@ -17,6 +17,8 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Views that read it while rendering are rendered again when its
 /// [`state`](Self::state) changes. Subscribe to it for [`PlayerEvent`]s.
 ///
+/// The display stays on while a video plays.
+///
 /// Its functions return at once, and mpv acts on them a moment later. Dropping
 /// it stops playback, and so does closing its window.
 pub struct Player {
@@ -99,6 +101,11 @@ impl Player {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let events = self.link.take_events();
         let state = self.link.state();
+        if let Some(playback) = &mut self.playback
+            && state.shows_motion() != self.state.shows_motion()
+        {
+            playback.surface.keep_awake(state.shows_motion());
+        }
         let shows_through_window = self
             .playback
             .as_ref()
@@ -134,7 +141,28 @@ impl Player {
     /// Problems that come up later, such as a missing file, are in
     /// [`PlaybackState::error`]. The source is never logged.
     pub fn load(&self, source: &str) -> Result<()> {
-        self.link.load(source).map_err(Error::from)
+        self.load_at(source, 0.)
+    }
+
+    /// Like [`load`](Self::load), but starts at a position in seconds, such as
+    /// where the user left off.
+    pub fn load_at(&self, source: &str, position: f64) -> Result<()> {
+        self.link.load(source, position).map_err(Error::from)
+    }
+
+    /// Unloads the source, which leaves the view black. The player can load
+    /// another one.
+    pub fn stop(&self) {
+        self.link.stop();
+    }
+
+    /// Adds subtitles from a file or URL to the current source, and selects
+    /// them. They then are one of [`PlaybackState::tracks`].
+    ///
+    /// This can come right after [`load`](Self::load). A failure is only
+    /// logged, without the source.
+    pub fn add_subtitle(&self, source: &str) -> Result<()> {
+        self.link.add_subtitle(source).map_err(Error::from)
     }
 
     pub fn state(&self) -> &PlaybackState {
@@ -165,6 +193,11 @@ impl Player {
             .ok();
     }
 
+    /// 1 is the normal speed. The pitch of the sound stays the same.
+    pub fn set_speed(&self, speed: f64) {
+        self.link.set(c"speed", &speed.to_string());
+    }
+
     /// In percent. 100 leaves the source's volume as it is.
     pub fn set_volume(&self, volume: f64) {
         self.link.set(c"volume", &volume.to_string());
@@ -180,7 +213,7 @@ impl Player {
     }
 
     /// Runs any [mpv command](https://mpv.io/manual/stable/#list-of-input-commands),
-    /// for what this type has no function for, such as `["set", "speed", "1.5"]`.
+    /// for what this type has no function for, such as `["add", "chapter", "1"]`.
     ///
     /// Only a NUL byte is an error here. If mpv refuses the command later, its
     /// name is logged, but not its arguments.

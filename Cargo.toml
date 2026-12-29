@@ -26,7 +26,11 @@ gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] 
 # Official gpui can't place a surface below its content on Windows. Cargo wants
 # another name here, so `lib.rs` renames it back.
 gpui_fast = { package = "gpui-fast", version = "0.1.25" }
-windows = { version = "0.62", features = ["Win32_Graphics_DirectComposition"] }
+windows = { version = "0.62", features = [
+    "Win32_Graphics_DirectComposition",
+    "Win32_System_Power",
+    "Win32_System_Threading",
+] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 gpui_platform_fast = { package = "gpui-fast-platform", version = "0.1.25" }
@@ -35,17 +39,17 @@ gpui_platform_fast = { package = "gpui-fast-platform", version = "0.1.25" }
 libc = "0.2"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", features = ["NSResponder", "NSView", "NSWindow", "objc2-quartz-core"] }
-objc2-foundation = { version = "0.3.2", features = ["NSGeometry", "NSString"] }
+objc2-foundation = { version = "0.3.2", features = ["NSGeometry", "NSProcessInfo", "NSString"] }
 objc2-quartz-core = { version = "0.3.2", features = ["CALayer", "CAOpenGLLayer", "CATransaction"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 khronos-egl = { version = "6", features = ["dynamic"] }
-raw-window-handle = "0.6"
+raw-window-handle = { version = "0.6", features = ["std"] }
 # Must resolve to the crates that gpui uses, as they share its connection.
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
 wayland-egl = "0.32"
-wayland-protocols = { version = "0.32", features = ["client"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # gpui has no Linux window system unless one is enabled.

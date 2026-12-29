@@ -6,6 +6,7 @@
 //! - `element` is the gpui element that the video shows in. The surface follows
 //!   it, and hides when a frame doesn't paint it.
 //! - `shows_through_window` says whether gpui must leave that area unpainted.
+//! - `keep_awake` keeps the display on or lets it turn off. Called on a change.
 //! - `stats` says how presentation is going.
 //! - `shut_down` stops rendering and frees mpv's render context.
 

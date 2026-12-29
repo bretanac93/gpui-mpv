@@ -79,7 +79,12 @@ fn selector(kind: TrackKind) -> &'static CStr {
 
 enum Request {
     Command(Vec<CString>),
-    Load(CString),
+    Load {
+        source: CString,
+        start: f64,
+    },
+    Stop,
+    AddSubtitle(CString),
     /// The surface can take frames, so a source may load.
     SurfaceReady,
     #[cfg(not(target_os = "windows"))]
@@ -135,9 +140,18 @@ impl Link {
         std::mem::take(&mut self.shared.events.lock().unwrap())
     }
 
-    pub fn load(&self, source: &str) -> Result<(), NulError> {
+    pub fn load(&self, source: &str, start: f64) -> Result<(), NulError> {
         let source = CString::new(source)?;
-        self.send(Request::Load(source));
+        self.send(Request::Load { source, start });
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        self.send(Request::Stop);
+    }
+
+    pub fn add_subtitle(&self, source: &str) -> Result<(), NulError> {
+        self.send(Request::AddSubtitle(CString::new(source)?));
         Ok(())
     }
 
@@ -250,6 +264,9 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
     // mpv would open a window of its own for a file that loads too early.
     let mut surface_ready = false;
     let mut waiting = None;
+    // mpv takes subtitles only for a source that has loaded.
+    let mut loaded = false;
+    let mut subtitles = Vec::new();
     let mut next_state = Instant::now();
     loop {
         // SAFETY: This is the only thread that waits for events.
@@ -260,15 +277,28 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                 error = None;
                 ended = false;
                 tracks = TrackList::default();
+                loaded = true;
                 events.push(PlayerEvent::Loaded);
             }
             ffi::EVENT_END_FILE => {
                 // SAFETY: libmpv sets `data` to this struct for this event, and
                 // it is valid until the next `wait_event`.
                 let end = unsafe { &*event.data.cast::<ffi::EventEndFile>() };
+                loaded = false;
+                if end.reason == ffi::END_FILE_REASON_STOP {
+                    // It may have been read again since the source was unloaded.
+                    position = None;
+                    next_state = Instant::now();
+                }
                 if end.reason == ffi::END_FILE_REASON_ERROR {
                     error = core.api.check(end.error).err().map(|e| e.to_string());
                     events.extend(error.clone().map(PlayerEvent::Failed));
+                }
+            }
+            ffi::EVENT_COMMAND_REPLY => {
+                // Only subtitles are added this way.
+                if let Err(e) = core.api.check(event.error) {
+                    log::warn!("mpv could not add the subtitles: {e}");
                 }
             }
             _ => {}
@@ -283,7 +313,20 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                         log::warn!("mpv refused the command {:?}: {e}", args.first());
                     }
                 }
-                Request::Load(source) => waiting = Some(source),
+                Request::Load { source, start } => {
+                    waiting = Some((source, start));
+                    loaded = false;
+                    subtitles.clear();
+                }
+                Request::Stop => {
+                    waiting = None;
+                    loaded = false;
+                    subtitles.clear();
+                    error = None;
+                    position = None;
+                    core.command(&[c"stop"]).ok();
+                }
+                Request::AddSubtitle(source) => subtitles.push(source),
                 Request::SurfaceReady => surface_ready = true,
                 #[cfg(not(target_os = "windows"))]
                 Request::SurfaceFailed(e) => {
@@ -292,13 +335,19 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                 }
                 Request::Quit => return,
             }
-            if surface_ready && let Some(source) = waiting.take() {
+            if surface_ready && let Some((source, start)) = waiting.take() {
                 position = None;
+                let options = CString::new(format!("start={start:.3}")).unwrap_or_default();
                 error = core
-                    .command(&[c"loadfile", &source])
+                    .command(&[c"loadfile", &source, c"replace", c"-1", &options])
                     .err()
                     .map(|e| e.to_string());
                 events.extend(error.clone().map(PlayerEvent::Failed));
+            }
+        }
+        if loaded {
+            for source in subtitles.drain(..) {
+                core.add_subtitle(&source);
             }
         }
         if !events.is_empty() || Instant::now() >= next_state {
@@ -308,11 +357,13 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
             let current = PlaybackState {
                 position,
                 duration: core.parsed(c"duration"),
+                buffered_to: core.parsed(c"demuxer-cache-time"),
                 paused: core.flag(c"pause"),
                 buffering: core.flag(c"paused-for-cache"),
                 ended: core.flag(c"eof-reached"),
                 volume: core.parsed(c"volume").unwrap_or(100.),
                 muted: core.flag(c"mute"),
+                speed: core.parsed(c"speed").unwrap_or(1.),
                 tracks: tracks.tracks.clone(),
                 error: error.clone(),
                 diagnostics: Diagnostics {
@@ -381,6 +432,23 @@ impl Core {
         // outlives the call along with its strings.
         self.api
             .check(unsafe { (self.api.command)(self.handle, args.as_mut_ptr()) })
+    }
+
+    /// Doesn't wait for the file, which can come from a slow server. The reply
+    /// is an event.
+    fn add_subtitle(&self, source: &CStr) {
+        let mut args = [
+            c"sub-add".as_ptr(),
+            source.as_ptr(),
+            c"select".as_ptr(),
+            std::ptr::null(),
+        ];
+        // SAFETY: The handle is live, the array is null-terminated, and mpv
+        // copies the strings before it returns.
+        let status = unsafe { (self.api.command_async)(self.handle, 0, args.as_mut_ptr()) };
+        if let Err(e) = self.api.check(status) {
+            log::warn!("mpv could not add the subtitles: {e}");
+        }
     }
 
     fn parsed<T: FromStr>(&self, name: &CStr) -> Option<T> {
@@ -455,7 +523,7 @@ mod tests {
     fn commands_change_playback() {
         let engine = Engine::new().unwrap();
         let link = engine.link().clone();
-        link.load("media/tracks-1080p60.mkv").unwrap();
+        link.load("media/tracks-1080p60.mkv", 0.).unwrap();
         thread::sleep(Duration::from_millis(300));
         assert_eq!(link.state().duration, None, "loaded before the surface");
         link.surface_ready();
@@ -493,7 +561,7 @@ mod tests {
         link.set(c"volume", "40");
         wait_for(&engine, "the volume", |s| s.volume == 40.);
 
-        link.load("media/does-not-exist.mkv").unwrap();
+        link.load("media/does-not-exist.mkv", 0.).unwrap();
         wait_for(&engine, "an error", |s| s.error.is_some());
         let error = link.state().error.clone().unwrap();
         assert!(
@@ -501,10 +569,17 @@ mod tests {
             "the error names the source"
         );
         assert_eq!(link.take_events(), [PlayerEvent::Failed(error)]);
-        link.load("media/h264-1080p60.mkv").unwrap();
-        wait_for(&engine, "recovery", |s| {
-            s.error.is_none() && s.position.is_some()
+        link.load("media/h264-1080p60.mkv", 12.).unwrap();
+        link.add_subtitle("media/subtitle.srt").unwrap();
+        wait_for(&engine, "recovery at the start position", |s| {
+            s.error.is_none() && s.position.is_some_and(|p| (p - 12.).abs() < 0.1)
         });
+        wait_for(&engine, "an external subtitle", |s| {
+            selected(s, TrackKind::Subtitle) == Some(1)
+        });
+        assert!(link.state().buffered_to > Some(12.));
+        link.set(c"speed", "1.5");
+        wait_for(&engine, "the speed", |s| s.speed == 1.5);
 
         link.command(&["seek", "100", "absolute-percent"]).unwrap();
         link.set(c"pause", "no");
@@ -514,6 +589,14 @@ mod tests {
             link.take_events(),
             [PlayerEvent::Loaded, PlayerEvent::Ended]
         );
+
+        link.stop();
+        wait_for(&engine, "nothing to be loaded", |s| {
+            s.position.is_none() && s.duration.is_none() && s.tracks.is_empty() && !s.ended
+        });
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(link.state().position, None);
+        assert_eq!(link.take_events(), []);
 
         assert!(engine.shut_down(Duration::from_secs(3)));
     }

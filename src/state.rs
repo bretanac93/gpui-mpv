@@ -8,6 +8,8 @@ pub struct PlaybackState {
     pub position: Option<f64>,
     /// In seconds. `None` for a live stream, or before the source has loaded.
     pub duration: Option<f64>,
+    /// In seconds, how far the source has been read ahead without a gap.
+    pub buffered_to: Option<f64>,
     pub paused: bool,
     /// Playback has stopped to wait for the network.
     pub buffering: bool,
@@ -16,6 +18,8 @@ pub struct PlaybackState {
     /// In percent. 100 leaves the source's volume as it is.
     pub volume: f64,
     pub muted: bool,
+    /// 1 is the normal speed.
+    pub speed: f64,
     pub tracks: Vec<Track>,
     /// Why playback failed. Never contains the source.
     pub error: Option<String>,
@@ -26,6 +30,11 @@ pub struct PlaybackState {
 }
 
 impl PlaybackState {
+    /// The picture is moving, or would be if it weren't waiting for the network.
+    pub(crate) fn shows_motion(&self) -> bool {
+        self.diagnostics.width.is_some() && !self.paused && !self.ended
+    }
+
     pub fn tracks_of(&self, kind: TrackKind) -> impl Iterator<Item = &Track> + Clone {
         self.tracks.iter().filter(move |track| track.kind == kind)
     }

@@ -1,5 +1,5 @@
 use crate::{
-    Player,
+    Player, TrackKind,
     gpui::{
         AnyElement, App, Entity, IntoElement, ParentElement, Refineable as _, RenderOnce,
         StyleRefinement, Styled, Window, black, div, prelude::FluentBuilder as _,
@@ -65,10 +65,16 @@ impl RenderOnce for VideoView {
             .when(!player.shows_through_window(), |view| view.bg(black()))
             .children(player.surface_element(self.player.entity_id()));
         view.style().refine(&self.style);
-        if self.children.is_empty() {
+        // mpv leaves the last frame up when a source has gone.
+        let stale = player.state().selected_track(TrackKind::Video).is_none();
+        if self.children.is_empty() && !stale {
             return view;
         }
-        let overlay = div().absolute().inset_0().children(self.children);
+        let overlay = div()
+            .absolute()
+            .inset_0()
+            .when(stale, |overlay| overlay.bg(black()))
+            .children(self.children);
         // On Windows, gpui-fast puts only deferred content above the video.
         #[cfg(target_os = "windows")]
         let overlay = crate::gpui::deferred(overlay);

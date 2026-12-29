@@ -26,10 +26,12 @@ player.read(cx).load("film.mkv")?;
 VideoView::new(&self.player).child(my_controls)
 ```
 
-- `Player` plays, pauses, seeks, sets the volume and selects tracks. `command`
-  is for everything else that mpv can do.
-- `player.read(cx).state()` has the position, duration, tracks and errors. Views
-  that read it stay up to date by themselves.
+- `Player` plays, pauses, seeks, stops, sets the volume and speed, selects
+  tracks and adds subtitle files. `load_at` resumes where the user left off.
+  `command` is for everything else that mpv can do.
+- `player.read(cx).state()` has the position, duration, how much is buffered, the
+  tracks and errors. Views that read it stay up to date by themselves.
+- The display stays on while a video plays.
 - `cx.subscribe` to the player for `PlayerEvent`s, such as the end of a video.
 - `VideoView` can go anywhere in a layout, and is styled like any other element.
   The video hides when its view isn't painted, such as on another tab, and
