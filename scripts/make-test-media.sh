@@ -1,5 +1,5 @@
 #!/bin/sh
-# Generates the PoC test files into ./media (not tracked by git).
+# Generates the test files into ./media (not tracked by git).
 # Usage: scripts/make-test-media.sh [seconds [tests]]
 # With `tests`, only the files that `cargo test` needs.
 set -eu
