@@ -1,12 +1,18 @@
 //! What mpv says about playback, as plain values.
 
-use crate::PlaybackError;
+use crate::{PlaybackError, SourceId};
 use std::{collections::BTreeMap, fmt};
 
 /// What mpv last said about playback.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct PlaybackState {
+    /// The source that all of this is about. `None` before the first one, and
+    /// after [`Player::stop`](crate::Player::stop).
+    ///
+    /// For a moment after [`Player::load`](crate::Player::load) this is still the
+    /// one before.
+    pub source: Option<SourceId>,
     /// In seconds. After an error, the last position that was known.
     pub position: Option<f64>,
     /// In seconds. `None` for a live stream, or before the source has loaded.
@@ -21,8 +27,8 @@ pub struct PlaybackState {
     pub buffering: bool,
     /// Playback has reached the end. The last frame stays visible.
     pub ended: bool,
-    /// In percent. 100 leaves the source's volume as it is.
-    pub volume: f64,
+    /// 100 leaves the source's volume as it is.
+    pub volume_percent: f64,
     /// The sound is off, whatever the volume.
     pub muted: bool,
     /// 1 is the normal speed.
@@ -33,16 +39,27 @@ pub struct PlaybackState {
     pub error: Option<PlaybackError>,
     /// Details for a stats overlay or a bug report.
     pub diagnostics: Diagnostics,
-    /// What `Player::get` was asked for, by mpv's names.
-    pub(crate) watched: BTreeMap<String, Option<String>>,
+    pub(crate) watched: Watched,
     /// The address of mpv's swapchain.
     #[cfg(target_os = "windows")]
     pub(crate) swapchain: Option<usize>,
 }
 
+/// What [`Player::watch`](crate::Player::watch) was asked for, by mpv's names.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Watched(pub BTreeMap<String, Option<String>>);
+
+/// Without the values, as one can be the source.
+impl fmt::Debug for Watched {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
 impl Default for PlaybackState {
     fn default() -> Self {
         Self {
+            source: None,
             position: None,
             duration: None,
             buffered_to: None,
@@ -50,13 +67,13 @@ impl Default for PlaybackState {
             loading: false,
             buffering: false,
             ended: false,
-            volume: 100.,
+            volume_percent: 100.,
             muted: false,
             speed: 1.,
             tracks: Vec::new(),
             error: None,
             diagnostics: Diagnostics::default(),
-            watched: BTreeMap::new(),
+            watched: Watched::default(),
             #[cfg(target_os = "windows")]
             swapchain: None,
         }
@@ -116,6 +133,7 @@ impl fmt::Display for Track {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 /// What a [`Track`] holds.
+#[non_exhaustive]
 pub enum TrackKind {
     /// Pictures.
     Video,

@@ -79,10 +79,10 @@
 //! # use gpui_mpv::{Player, PlayerEvent, gpui::*};
 //! # fn example(player: &Entity<Player>, cx: &mut App) {
 //! cx.subscribe(player, |player, event, cx| match event {
-//!     PlayerEvent::Ended => {
+//!     PlayerEvent::Ended { .. } => {
 //!         player.read(cx).load("next.mkv").ok();
 //!     }
-//!     PlayerEvent::Failed(error) => eprintln!("can't play it: {error}"),
+//!     PlayerEvent::Failed { error, .. } => eprintln!("can't play it: {error}"),
 //!     _ => {}
 //! })
 //! .detach();
@@ -176,7 +176,7 @@ mod tests;
 mod view;
 
 pub use error::{Error, PlaybackError, Result};
-pub use player::{Player, PlayerEvent, PlayerOptions};
-pub use source::Source;
+pub use player::{Player, PlayerEvent, PlayerOptions, Watch};
+pub use source::{Source, SourceId};
 pub use state::{Diagnostics, PlaybackState, PresentationStats, Track, TrackKind};
 pub use view::VideoView;

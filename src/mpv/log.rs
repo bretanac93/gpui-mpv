@@ -24,6 +24,19 @@ impl Filter {
         }
     }
 
+    /// Remembers what is played. The whole of it and the file's name count
+    /// however short they are, even if that costs harmless lines.
+    pub fn add_address(&mut self, address: &str) {
+        self.add(address);
+        let path = address.split(['?', '#']).next().unwrap_or_default();
+        let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+        for text in [address, name, &decode(name)] {
+            if !text.is_empty() && !self.secrets.iter().any(|s| s == text) {
+                self.secrets.push(text.into());
+            }
+        }
+    }
+
     /// Whole lines are left out, as that is safer than cutting parts of them.
     /// Every URL goes, since a server can send mpv to one we don't know.
     pub fn allows(&self, line: &str) -> bool {
@@ -66,6 +79,9 @@ mod tests {
         ] {
             assert_eq!(filter.allows(line), line == "GET /films/x", "{line}");
         }
+        assert!(filter.allows("Using hardware decoding (nvdec)."));
+        filter.add_address("films/x.mkv");
+        assert!(!filter.allows("Cannot open file '/films/x.mkv'"));
         assert!(filter.allows("Using hardware decoding (nvdec)."));
     }
 }

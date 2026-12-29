@@ -30,9 +30,10 @@ use std::{borrow::Cow, marker::PhantomData};
 /// An mpv option that can be read and changed.
 ///
 /// The type is what the caller says it is. If mpv refuses a value, as when it
-/// is out of range, the setting stays as it was and a warning is logged.
+/// is out of range, the setting stays as it was, with a
+/// [`PlayerEvent::CommandFailed`](crate::PlayerEvent::CommandFailed).
 ///
-/// See [`Player::set`](crate::Player::set), [`get`](crate::Player::get),
+/// See [`Player::set`](crate::Player::set), [`watch`](crate::Player::watch),
 /// [`adjust`](crate::Player::adjust) and [`toggle`](crate::Player::toggle).
 #[derive(Clone, Debug)]
 pub struct Setting<T> {
@@ -40,7 +41,7 @@ pub struct Setting<T> {
     value: PhantomData<fn() -> T>,
 }
 
-/// A value of mpv's that can only be read, with [`Player::get`](crate::Player::get).
+/// A value of mpv's that can only be read, with [`Player::watch`](crate::Player::watch).
 #[derive(Clone, Debug)]
 pub struct Property<T> {
     name: Cow<'static, str>,
@@ -141,6 +142,7 @@ macro_rules! choices {
     ($($(#[$doc:meta])* $name:ident { $($(#[$variant_doc:meta])* $variant:ident = $text:expr,)* })*) => {$(
         $(#[$doc])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[non_exhaustive]
         pub enum $name {
             $($(#[$variant_doc])* $variant,)*
         }

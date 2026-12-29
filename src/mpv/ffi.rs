@@ -16,12 +16,13 @@ const MINIMUM_API: (c_ulong, c_ulong) = (2, if cfg!(target_os = "windows") { 6 }
 
 pub const EVENT_SHUTDOWN: c_int = 1;
 pub const EVENT_LOG_MESSAGE: c_int = 2;
+pub const EVENT_START_FILE: c_int = 6;
 pub const EVENT_COMMAND_REPLY: c_int = 5;
 pub const EVENT_END_FILE: c_int = 7;
 pub const EVENT_FILE_LOADED: c_int = 8;
 
-pub const END_FILE_REASON_STOP: c_int = 2;
 pub const END_FILE_REASON_ERROR: c_int = 4;
+pub const END_FILE_REASON_REDIRECT: c_int = 5;
 
 pub const ERROR_LOADING_FAILED: c_int = -13;
 pub const ERROR_NOTHING_TO_PLAY: c_int = -16;
@@ -76,6 +77,14 @@ pub struct EventLogMessage {
 pub struct EventEndFile {
     pub reason: c_int,
     pub error: c_int,
+    pub playlist_entry_id: i64,
+    pub playlist_insert_id: i64,
+    pub playlist_insert_num_entries: c_int,
+}
+
+#[repr(C)]
+pub struct EventStartFile {
+    pub playlist_entry_id: i64,
 }
 
 #[repr(C)]

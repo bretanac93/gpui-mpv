@@ -23,25 +23,39 @@ pub enum Error {
     /// The window can't hold a native surface, as with X11.
     #[error("the window can't show video: {0}")]
     UnsupportedWindow(&'static str),
-    /// A source or a command contained a NUL byte.
-    #[error("the text contains a NUL byte")]
-    NulByte(#[from] std::ffi::NulError),
+    /// A source or a command contains a NUL byte, or on Windows a path isn't
+    /// valid Unicode.
+    #[error("the text contains something that mpv can't take")]
+    InvalidText,
+    /// The player's window has closed.
+    #[error("the player has shut down")]
+    Closed,
     /// A header's name is empty or has a `:`, or it has a line break, which would
     /// make it two headers. Or its value ends with a backslash.
     #[error("an HTTP header is not valid")]
     InvalidHeader,
     /// The system or mpv refused something that should have worked.
-    #[error("{0:#}")]
-    Other(anyhow::Error),
+    #[error("{0}")]
+    Other(String),
 }
 
 /// A result with this library's [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// Finds the error again that went through a function returning `anyhow`'s.
-impl From<anyhow::Error> for Error {
-    fn from(error: anyhow::Error) -> Self {
-        error.downcast().unwrap_or_else(Self::Other)
+impl Error {
+    /// Finds the error again that went through a function returning `anyhow`'s.
+    /// Not a `From`, which would make `anyhow` part of the API.
+    pub(crate) fn from_internal(error: anyhow::Error) -> Self {
+        error
+            .downcast()
+            .unwrap_or_else(|error| Self::Other(format!("{error:#}")))
+    }
+}
+
+/// Without the text, which can be secret.
+impl From<std::ffi::NulError> for Error {
+    fn from(_: std::ffi::NulError) -> Self {
+        Self::InvalidText
     }
 }
 

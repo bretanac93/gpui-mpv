@@ -37,7 +37,7 @@ impl Render for Minimal {
 }
 
 fn main() {
-    let source = std::env::args().nth(1).expect("needs a file or URL");
+    let source = std::env::args_os().nth(1).expect("needs a file or URL");
     gpui_platform::application().run(move |cx| {
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         cx.open_window(WindowOptions::default(), |window, cx| {

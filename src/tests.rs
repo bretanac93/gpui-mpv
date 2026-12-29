@@ -158,23 +158,26 @@ fn views_and_subscribers_hear_of_changes(cx: &mut TestAppContext) {
             events.borrow_mut().push((event.clone(), tracks));
         })
     });
-    player.read_with(cx, |player, _| {
-        assert_eq!((player.state().volume, player.state().speed), (100., 1.));
+    let id = player.read_with(cx, |player, _| {
+        assert_eq!(
+            (player.state().volume_percent, player.state().speed),
+            (100., 1.)
+        );
         // mpv treats the end differently without a picture.
         player.set(Setting::<String>::new("vo"), "null");
         player.pause();
-        player.load(Source::new(TRACKS).start(12.)).unwrap();
+        player.load(Source::new(TRACKS).start(12.)).unwrap()
     });
     wait_for(&player, cx, "a paused start at 12 s", |s| {
         s.paused && !s.loading && s.position.is_some_and(|p| (p - 12.).abs() < 0.3)
     });
     let count = player.read_with(cx, |player, _| player.state().tracks.len());
     assert!(count > 3);
-    assert_eq!(*events.borrow(), [(PlayerEvent::Loaded, count)]);
+    assert_eq!(*events.borrow(), [(PlayerEvent::Loaded { id }, count)]);
 
     let renders = view.read_with(cx, |view, _| view.renders);
-    player.read_with(cx, |player, _| player.set_volume(40.));
-    wait_for(&player, cx, "the volume", |s| s.volume == 40.);
+    player.read_with(cx, |player, _| player.set_volume_percent(40.));
+    wait_for(&player, cx, "the volume", |s| s.volume_percent == 40.);
     cx.run_until_parked();
     assert!(view.read_with(cx, |view, _| view.renders) > renders);
 
@@ -188,7 +191,7 @@ fn views_and_subscribers_hear_of_changes(cx: &mut TestAppContext) {
     });
     wait_for(&player, cx, "the end", |s| s.ended);
     wait_until(cx, "the event", |_| events.borrow().len() == 2);
-    assert_eq!(events.borrow()[1].0, PlayerEvent::Ended);
+    assert_eq!(events.borrow()[1].0, PlayerEvent::Ended { id });
 
     // As an app does for a playlist.
     player.read_with(cx, |player, _| player.load(TRACKS).unwrap());
@@ -218,16 +221,18 @@ fn tracks_and_settings_change_during_playback(cx: &mut TestAppContext) {
         s.selected_track(TrackKind::Subtitle).is_none()
     });
 
+    let (delay, visible) = player.read_with(cx, |player, _| {
+        (player.watch(SUBTITLE_DELAY), player.watch(SUBTITLE_VISIBLE))
+    });
     player.read_with(cx, |player, _| {
-        assert_eq!(player.get(SUBTITLE_DELAY), None, "not asked for yet");
+        assert_eq!(player.get(&delay), None, "no answer yet");
         player.adjust(SUBTITLE_DELAY, 0.5);
         player.adjust(SUBTITLE_DELAY, -0.75);
-        player.get(SUBTITLE_VISIBLE);
         player.toggle(SUBTITLE_VISIBLE);
     });
     wait_until(cx, "the settings", |cx| {
         player.read_with(cx, |player, _| {
-            player.get(SUBTITLE_DELAY) == Some(-0.25) && player.get(SUBTITLE_VISIBLE) == Some(false)
+            player.get(&delay) == Some(-0.25) && player.get(&visible) == Some(false)
         })
     });
 }
@@ -253,7 +258,7 @@ fn failures_have_a_type(cx: &mut TestAppContext) {
     });
 
     player.read_with(cx, |player, _| {
-        assert!(matches!(player.load("a\0b"), Err(Error::NulByte(_))));
+        assert!(matches!(player.load("a\0b"), Err(Error::InvalidText)));
         let source = Source::new(TRACKS).header("", "");
         assert!(matches!(player.load(source), Err(Error::InvalidHeader)));
     });
@@ -284,11 +289,13 @@ fn the_display_stays_on_only_while_playing(cx: &mut TestAppContext) {
     assert!(!seen.awake.get());
     type Step = (&'static str, bool, fn(&Player));
     let steps: [Step; 5] = [
-        ("playing", true, |player| player.load(TRACKS).unwrap()),
+        ("playing", true, |player| _ = player.load(TRACKS).unwrap()),
         ("paused", false, Player::pause),
         ("playing again", true, Player::play),
         ("stopped", false, Player::stop),
-        ("another one", true, |player| player.load(TRACKS).unwrap()),
+        ("another one", true, |player| {
+            _ = player.load(TRACKS).unwrap()
+        }),
     ];
     for (what, awake, step) in steps {
         player.read_with(cx, |player, _| step(player));
@@ -321,7 +328,28 @@ fn a_player_ends_with_its_window_or_when_dropped(cx: &mut TestAppContext) {
     // Someone may still hold it.
     player.read_with(&cx.cx, |player, _| {
         player.play();
-        player.load(TRACKS).unwrap();
+        assert!(matches!(player.load(TRACKS), Err(Error::Closed)));
         assert_eq!(player.presentation_stats().drawn, 0);
     });
+}
+
+/// Files on Linux can have such names, and mpv takes them.
+#[cfg(target_os = "linux")]
+#[gpui::test]
+#[ignore = "needs libmpv and scripts/make-test-media.sh"]
+fn paths_do_not_have_to_be_text(cx: &mut TestAppContext) {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+    let name = format!("gpui-mpv-{}-", std::process::id());
+    let name = [name.as_bytes(), b"\xff.mkv"].concat();
+    let path = std::env::temp_dir().join(OsStr::from_bytes(&name));
+    std::os::unix::fs::symlink(std::fs::canonicalize(TRACKS).unwrap(), &path).unwrap();
+
+    let (view, cx) = open(cx);
+    let player = view.read_with(cx, |view, _| view.player.clone());
+    player.read_with(cx, |player, _| player.load(&path).unwrap());
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_for(&player, cx, "playback", |s| s.position.is_some());
+    }));
+    std::fs::remove_file(&path).unwrap();
+    result.unwrap();
 }

@@ -19,10 +19,12 @@ use gpui::{
 };
 use gpui_mpv::{
     PlaybackState, Player, PlayerEvent, PlayerOptions, PresentationStats, TrackKind, VideoView,
+    Watch,
     settings::{MIXER_NAME, SUBTITLE_DELAY},
 };
 use std::{
     cell::Cell,
+    ffi::OsString,
     process::ExitCode,
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
@@ -58,6 +60,7 @@ struct PlayerView {
     seek_bar: Rc<Cell<Bounds<Pixels>>>,
     /// The position being dragged to, as a fraction of the duration.
     dragging: Option<f64>,
+    subtitle_delay: Watch<f64>,
     _stress_test: Option<Task<()>>,
 }
 
@@ -65,13 +68,13 @@ impl PlayerView {
     fn new(player: Entity<Player>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        cx.subscribe(&player, |_, player, event, cx| {
-            if let PlayerEvent::Failed(_) = event {
-                eprintln!(
-                    "{}",
-                    error_text(player.read(cx).state()).unwrap_or_default()
-                );
+        cx.subscribe(&player, |_, _, event, _| match event {
+            PlayerEvent::Failed { error, .. } => eprintln!("Playback failed: {error}"),
+            PlayerEvent::Crashed(error) => eprintln!("The player crashed: {error}"),
+            PlayerEvent::CommandFailed { command, error } => {
+                eprintln!("mpv refused `{command}`: {error}");
             }
+            _ => {}
         })
         .detach();
         let stress_test = std::env::var_os("GPUI_MPV_STRESS_TEST").map(|_| {
@@ -80,6 +83,7 @@ impl PlayerView {
             })
         });
         Self {
+            subtitle_delay: player.read(cx).watch(SUBTITLE_DELAY),
             player,
             focus,
             show_stats: false,
@@ -244,7 +248,7 @@ impl PlayerView {
         let state = self.player.read(cx).state();
         let mpv = &state.diagnostics;
         let surface = self.player.read(cx).presentation_stats();
-        let subtitle_delay = self.player.read(cx).get(SUBTITLE_DELAY).unwrap_or(0.);
+        let subtitle_delay = self.player.read(cx).get(&self.subtitle_delay).unwrap_or(0.);
         div()
             .absolute()
             .top(px(24.))
@@ -439,8 +443,8 @@ fn format_time(seconds: f64) -> String {
 
 /// The source from the command line, or from standard input for `-`, which
 /// keeps a secret URL out of the process list.
-fn read_source() -> Option<String> {
-    let mut args = std::env::args().skip(1);
+fn read_source() -> Option<OsString> {
+    let mut args = std::env::args_os().skip(1);
     let (Some(source), None) = (args.next(), args.next()) else {
         return None;
     };
@@ -450,7 +454,7 @@ fn read_source() -> Option<String> {
     let mut line = String::new();
     std::io::stdin().read_line(&mut line).ok()?;
     let line = line.trim();
-    (!line.is_empty()).then(|| line.to_string())
+    (!line.is_empty()).then(|| line.into())
 }
 
 fn main() -> ExitCode {

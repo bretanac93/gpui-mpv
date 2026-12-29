@@ -1,5 +1,6 @@
 use crate::{
-    Error, PlaybackError, PlaybackState, PresentationStats, Result, Source, Track, TrackKind,
+    Error, PlaybackError, PlaybackState, PresentationStats, Result, Source, SourceId, Track,
+    TrackKind,
     gpui::{
         AnyElement, App, AppContext as _, Context, Entity, EntityId, EventEmitter, IntoElement,
         Subscription, Task, Window,
@@ -8,7 +9,7 @@ use crate::{
     settings::{Number, Property, Setting, Value},
     surface::Surface,
 };
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{ffi::OsStr, fmt, path::PathBuf, sync::Arc, time::Duration};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -19,8 +20,9 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 ///
 /// The display stays on while a video plays.
 ///
-/// Its functions return at once, and mpv acts on them a moment later. Dropping
-/// it stops playback, and so does closing its window.
+/// Its functions return at once, and mpv acts on them a moment later. If mpv then
+/// refuses, there is a [`PlayerEvent`]. Dropping the player stops playback, and so
+/// does closing its window.
 pub struct Player {
     link: Link,
     state: Arc<PlaybackState>,
@@ -64,14 +66,55 @@ impl PlayerOptions {
 #[non_exhaustive]
 pub enum PlayerEvent {
     /// A source has loaded, so its duration and tracks are known.
-    Loaded,
+    Loaded {
+        /// What [`Player::load`] returned.
+        id: SourceId,
+    },
     /// Playback has reached the end. A good time to load the next video.
-    Ended,
-    /// Playback failed, for the same reason as in [`PlaybackState::error`].
-    Failed(PlaybackError),
+    Ended {
+        /// What [`Player::load`] returned.
+        id: SourceId,
+    },
+    /// A source could not be played, or not to its end.
+    Failed {
+        /// What [`Player::load`] returned.
+        id: SourceId,
+        /// The same as in [`PlaybackState::error`].
+        error: PlaybackError,
+    },
+    /// The player can't play anything any more. Open another one.
+    Crashed(PlaybackError),
+    /// mpv refused something that a function of [`Player`] asked for, such as a
+    /// value that is out of range, or a subtitle file that doesn't exist.
+    CommandFailed {
+        /// The mpv command, such as `set sub-scale` or `sub-add`. Without the
+        /// value or the file, which can be secret.
+        command: String,
+        /// Why, in mpv's words.
+        error: String,
+    },
 }
 
 impl EventEmitter<PlayerEvent> for Player {}
+
+/// Keeps a value of mpv's up to date. From [`Player::watch`].
+#[must_use = "the value is only kept up to date while this lives"]
+pub struct Watch<T: Value> {
+    link: Link,
+    property: Property<T>,
+}
+
+impl<T: Value> Drop for Watch<T> {
+    fn drop(&mut self) {
+        self.link.unwatch(self.property.name());
+    }
+}
+
+impl<T: Value> fmt::Debug for Watch<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Watch").field(&self.property.name()).finish()
+    }
+}
 
 struct Playback {
     engine: Engine,
@@ -93,13 +136,14 @@ impl Player {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<Entity<Self>> {
-        let engine = Engine::new(&options.settings, options.libmpv.as_deref())?;
+        let engine = Engine::new(&options.settings, options.libmpv.as_deref())
+            .map_err(Error::from_internal)?;
         let link = engine.link().clone();
         let surface = match Surface::attach(link.clone(), window, cx) {
             Ok(surface) => surface,
             Err(error) => {
                 engine.shut_down(SHUTDOWN_TIMEOUT);
-                return Err(error.into());
+                return Err(Error::from_internal(error));
             }
         };
         let window = window.window_handle().window_id();
@@ -179,7 +223,11 @@ impl Player {
     /// Takes a path or URL as text, or a [`Source`] for more control. Problems
     /// that come up later, such as a missing file, are in
     /// [`PlaybackState::error`]. The address is never logged.
-    pub fn load(&self, source: impl Into<Source>) -> Result<()> {
+    ///
+    /// The events about it have the id that this returns. A source that another
+    /// one replaces has no more events.
+    pub fn load(&self, source: impl Into<Source>) -> Result<SourceId> {
+        self.check_open()?;
         self.link.load(&source.into())
     }
 
@@ -192,10 +240,18 @@ impl Player {
     /// Adds subtitles from a file or URL to the current source, and selects
     /// them. They then are one of [`PlaybackState::tracks`].
     ///
-    /// This can come right after [`load`](Self::load). A failure is only
-    /// logged, without the source.
-    pub fn add_subtitle(&self, source: &str) -> Result<()> {
-        self.link.add_subtitle(source).map_err(Error::from)
+    /// This can come right after [`load`](Self::load). If mpv can't read them,
+    /// there is a [`PlayerEvent::CommandFailed`].
+    pub fn add_subtitle(&self, source: impl AsRef<OsStr>) -> Result<()> {
+        self.check_open()?;
+        self.link.add_subtitle(source.as_ref())
+    }
+
+    fn check_open(&self) -> Result<()> {
+        match self.playback {
+            Some(_) => Ok(()),
+            None => Err(Error::Closed),
+        }
     }
 
     /// What playback is doing now. A view that reads this while rendering is
@@ -220,8 +276,10 @@ impl Player {
         self.command(&["cycle", "pause"]).ok();
     }
 
-    /// Seeks to a position in seconds.
+    /// Seeks to a position in seconds. A negative one is the start.
     pub fn seek_to(&self, position: f64) {
+        // mpv would count it from the end.
+        let position = if position < 0. { 0. } else { position };
         self.command(&["seek", &format!("{position:.3}"), "absolute+exact"])
             .ok();
     }
@@ -237,9 +295,9 @@ impl Player {
         self.link.set("speed", &speed.to_string());
     }
 
-    /// In percent. 100 leaves the source's volume as it is.
-    pub fn set_volume(&self, volume: f64) {
-        self.link.set("volume", &volume.to_string());
+    /// 100 leaves the source's volume as it is, and 0 is silent.
+    pub fn set_volume_percent(&self, percent: f64) {
+        self.link.set("volume", &percent.to_string());
     }
 
     /// Turns the sound off or on, and keeps the volume.
@@ -284,27 +342,48 @@ impl Player {
         self.link.change("cycle", setting.name(), "up");
     }
 
-    /// One of mpv's [`settings`](crate::settings) or properties.
+    /// Keeps up with one of mpv's [`settings`](crate::settings) or properties,
+    /// for as long as the result lives. Read it with [`get`](Self::get).
     ///
-    /// The first call for each only asks mpv, and gives `None`. From then on the
-    /// value is part of the player's state, so a view that calls this while
-    /// rendering is rendered again with it. It is also `None` while mpv has no
-    /// such value.
-    pub fn get<T: Value>(&self, property: impl Into<Property<T>>) -> Option<T> {
+    /// ```no_run
+    /// # use gpui_mpv::{Player, Watch, settings::SUBTITLE_DELAY};
+    /// # fn example(player: &Player) {
+    /// // Keep it in your view.
+    /// let delay: Watch<f64> = player.watch(SUBTITLE_DELAY);
+    /// // In `render`.
+    /// let seconds: Option<f64> = player.get(&delay);
+    /// # }
+    /// ```
+    pub fn watch<T: Value>(&self, property: impl Into<Property<T>>) -> Watch<T> {
         let property = property.into();
-        let Some(value) = self.state.watched.get(property.name()) else {
-            self.link.watch(property.name());
-            return None;
-        };
+        self.link.watch(property.name());
+        Watch {
+            link: self.link.clone(),
+            property,
+        }
+    }
+
+    /// The value of a setting or property that is being watched. It is part of
+    /// the player's state, so a view that reads it while rendering is rendered
+    /// again when it changes.
+    ///
+    /// `None` until mpv has answered for the first time, and while it has no
+    /// such value.
+    pub fn get<T: Value>(&self, watch: &Watch<T>) -> Option<T> {
+        let value = self.state.watched.0.get(watch.property.name())?;
         value.as_deref().and_then(T::from_mpv)
     }
 
     /// Runs any [mpv command](https://mpv.io/manual/stable/#list-of-input-commands),
     /// for what this type has no function for, such as `["add", "chapter", "1"]`.
     ///
-    /// Only a NUL byte is an error here. If mpv refuses the command later, its
-    /// name is logged, but not its arguments.
+    /// If mpv refuses it, there is a [`PlayerEvent::CommandFailed`].
+    ///
+    /// **mpv takes these as they are**, so they can get in this type's way. Play
+    /// sources with [`load`](Self::load): one from `loadfile` has no events, and
+    /// can end up in the log. `quit` ends the player for good.
     pub fn command(&self, args: &[&str]) -> Result<()> {
+        self.check_open()?;
         self.link.command(args).map_err(Error::from)
     }
 

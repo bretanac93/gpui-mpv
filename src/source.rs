@@ -2,7 +2,25 @@ use crate::{
     Error, Result,
     settings::{Setting, Value},
 };
-use std::fmt;
+use std::{
+    ffi::{CString, OsStr, OsString},
+    fmt,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+/// Tells the sources that players have loaded apart.
+///
+/// [`Player::load`](crate::Player::load) gives a new one each time, also for the
+/// same address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SourceId(u64);
+
+impl SourceId {
+    pub(crate) fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 /// What to play, and how.
 ///
@@ -19,14 +37,14 @@ use std::fmt;
 /// logged, and its `Debug` leaves them out.
 #[derive(Clone, PartialEq)]
 pub struct Source {
-    pub(crate) address: String,
+    pub(crate) address: OsString,
     pub(crate) headers: Vec<(String, String)>,
     settings: Vec<(String, String)>,
 }
 
 impl Source {
-    /// Takes the path of a file or a URL.
-    pub fn new(address: impl Into<String>) -> Self {
+    /// Takes the path of a file or a URL, as text or as a `Path`.
+    pub fn new(address: impl Into<OsString>) -> Self {
         Self {
             address: address.into(),
             headers: Vec::new(),
@@ -52,6 +70,9 @@ impl Source {
 
     /// Changes a setting while this source plays. What it was before comes back
     /// afterwards.
+    ///
+    /// If mpv refuses the value, that is only in the log, and the source plays
+    /// without it.
     pub fn with<T: Value>(mut self, setting: Setting<T>, value: impl Into<T>) -> Self {
         self.settings.push(setting.assign(value));
         self
@@ -84,7 +105,16 @@ impl Source {
     }
 }
 
-impl<T: Into<String>> From<T> for Source {
+/// A path or URL as mpv takes it.
+pub(crate) fn address(address: &OsStr) -> Result<CString> {
+    #[cfg(unix)]
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(address);
+    #[cfg(not(unix))]
+    let bytes = address.to_str().ok_or(Error::InvalidText)?;
+    Ok(CString::new(bytes)?)
+}
+
+impl<T: Into<OsString>> From<T> for Source {
     fn from(address: T) -> Self {
         Self::new(address)
     }
