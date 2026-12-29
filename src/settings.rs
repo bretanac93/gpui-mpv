@@ -31,8 +31,9 @@ use std::{borrow::Cow, marker::PhantomData};
 /// An mpv option that can be read and changed.
 ///
 /// For custom settings, choose a Rust type that is compatible with the mpv
-/// option. A rejected value leaves the setting unchanged and is reported
-/// through [`PlayerEvent::CommandFailed`](crate::PlayerEvent::CommandFailed).
+/// option. A value rejected during playback leaves the setting unchanged
+/// and is reported through
+/// [`PlayerEvent::CommandFailed`](crate::PlayerEvent::CommandFailed).
 ///
 /// See [`Player::set`](crate::Player::set), [`watch`](crate::Player::watch),
 /// [`adjust`](crate::Player::adjust) and [`toggle`](crate::Player::toggle).
@@ -239,8 +240,8 @@ impl Value for bool {
     }
 }
 
-/// Audio delay in seconds. Positive values delay the audio. Resets to 0 for
-/// each source.
+/// Audio delay in seconds. Positive values delay the audio. A change lasts
+/// until the source ends or is replaced.
 pub const AUDIO_DELAY: Setting<f64> = Setting::new("audio-delay");
 /// The audio channel layout.
 pub const AUDIO_CHANNELS: Setting<AudioChannels> = Setting::new("audio-channels");
@@ -248,8 +249,8 @@ pub const AUDIO_CHANNELS: Setting<AudioChannels> = Setting::new("audio-channels"
 /// [`PlayerOptions`](crate::PlayerOptions).
 pub const MIXER_NAME: Setting<String> = Setting::new("audio-client-name");
 
-/// Subtitle delay in seconds. Positive values delay subtitles. Resets to 0 for
-/// each source.
+/// Subtitle delay in seconds. Positive values delay subtitles. A change lasts
+/// until the source ends or is replaced.
 pub const SUBTITLE_DELAY: Setting<f64> = Setting::new("sub-delay");
 /// Subtitle size factor. 1 is the normal size.
 pub const SUBTITLE_SCALE: Setting<f64> = Setting::new("sub-scale");

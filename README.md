@@ -27,8 +27,9 @@ You can also [bundle libmpv](https://docs.rs/gpui-mpv/latest/gpui_mpv/#libmpv)
 with your app. To override the library path, set `GPUI_MPV_LIBMPV` to the
 absolute path of the shared library.
 
-On Linux, the graphics driver needs EGL 1.5 and OpenGL 3.3. Building there
-also needs `pkg-config` and the development files of Wayland, xkbcommon,
+On Linux, the graphics driver needs EGL 1.5 and OpenGL 3.3, and the Wayland
+compositor needs the `viewporter` and `presentation-time` protocols. Building
+there also needs `pkg-config` and the development files of Wayland, xkbcommon,
 Fontconfig and FreeType. On Debian:
 
 ```sh

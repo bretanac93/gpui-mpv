@@ -33,15 +33,19 @@
 //! # libmpv
 //!
 //! gpui-mpv requires libmpv from mpv 0.40 or later, or 0.42 or later on
-//! Windows. The library is loaded at runtime when a player opens. The search
-//! order is:
+//! Windows. The library is loaded at runtime when a player opens, from the first of
+//! these that is set:
 //!
 //! 1. The path in the environment variable `GPUI_MPV_LIBMPV`.
 //! 2. The path given to [`PlayerOptions::libmpv`].
-//! 3. A bundled copy of libmpv. On Windows, place `libmpv-2.dll` next to the
+//!
+//! Opening a player fails if there is no usable library at that path. If neither
+//! is set, these places are searched in order:
+//!
+//! 1. A bundled copy of libmpv. On Windows, place `libmpv-2.dll` next to the
 //!    executable. On macOS, place `libmpv.2.dylib` in `Contents/Frameworks`. On
 //!    Linux, place `libmpv.so.2` in `lib` or `../lib` relative to the executable.
-//! 4. The system library search path, followed by Homebrew's library
+//! 2. The system library search path, followed by Homebrew's library
 //!    directories on macOS.
 //!
 //! ## Bundling libmpv
@@ -154,10 +158,12 @@
 //!
 //! # Known limits
 //!
-//! - Linux needs Wayland. X11 is not supported.
+//! - Linux needs a Wayland compositor with `wl_compositor` 4, `wl_subcompositor`,
+//!   `wp_viewporter` and `wp_presentation`. X11 is not supported. The display is
+//!   kept on only if the compositor has `zwp_idle_inhibit_manager_v1`.
 //! - On Windows, a scrolling parent doesn't crop the video.
-//! - On macOS, new frames stop for about a third of a second when the window
-//!   enters or leaves fullscreen.
+//! - On macOS, the picture briefly stops while the window enters or leaves
+//!   fullscreen.
 
 #![warn(
     missing_docs,

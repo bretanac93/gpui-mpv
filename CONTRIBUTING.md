@@ -16,8 +16,8 @@ To verify video rendering and playback controls, run the player example. Press
 cargo run --release --example player -- film.mkv
 ```
 
-The stress example reports frame presentation statistics during window resizing
-and fullscreen transitions:
+On Linux and macOS, the stress example reports frame presentation statistics
+during window resizing and fullscreen transitions:
 
 ```sh
 cargo run --release --example stress -- film.mkv

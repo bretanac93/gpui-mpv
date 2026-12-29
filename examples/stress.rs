@@ -1,5 +1,5 @@
 //! Measures how frames reach the screen while the window resizes, and while it
-//! goes fullscreen and back: `cargo run --release --example stress -- film.mkv`
+//! goes fullscreen and back, on Linux and macOS: `cargo run --release --example stress -- film.mkv`
 
 #[cfg(target_os = "windows")]
 extern crate gpui_fast as gpui;
@@ -30,6 +30,10 @@ async fn wait(cx: &AsyncWindowContext, milliseconds: u64) {
 
 async fn measure(player: &Entity<Player>, cx: &mut AsyncWindowContext) -> anyhow::Result<()> {
     wait(cx, 4_000).await;
+    let state = player.read_with(cx, |player, _| player.state().clone());
+    if let Some(error) = state.error {
+        return Err(error.into());
+    }
     for name in ["resize", "fullscreen"] {
         let before = player.read_with(cx, |player, _| {
             player.reset_presentation_timing();
@@ -48,6 +52,7 @@ async fn measure(player: &Entity<Player>, cx: &mut AsyncWindowContext) -> anyhow
             }
         }
         let after = player.read_with(cx, |player, _| player.presentation_stats());
+        anyhow::ensure!(after.drawn > before.drawn, "no frames were reported");
         println!(
             "{name}: {} drawn, {} skipped, longest gap {:?}, slowest frame {:?}, \
              {} shown, {} discarded, longest gap on screen {:?}",
@@ -84,7 +89,7 @@ fn main() {
             window
                 .spawn(cx, async move |cx| {
                     if let Err(error) = measure(&measured, cx).await {
-                        eprintln!("the window closed too early: {error}");
+                        eprintln!("could not measure: {error}");
                     }
                     cx.update(|_, cx| cx.quit()).ok();
                 })
