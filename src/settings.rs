@@ -240,8 +240,8 @@ impl Value for bool {
     }
 }
 
-/// Audio delay in seconds. Positive values delay the audio. A change lasts
-/// until the source ends or is replaced.
+/// Audio delay in seconds. Positive values delay the audio. A change during
+/// playback is undone when mpv unloads the file.
 pub const AUDIO_DELAY: Setting<f64> = Setting::new("audio-delay");
 /// The audio channel layout.
 pub const AUDIO_CHANNELS: Setting<AudioChannels> = Setting::new("audio-channels");
@@ -249,8 +249,8 @@ pub const AUDIO_CHANNELS: Setting<AudioChannels> = Setting::new("audio-channels"
 /// [`PlayerOptions`](crate::PlayerOptions).
 pub const MIXER_NAME: Setting<String> = Setting::new("audio-client-name");
 
-/// Subtitle delay in seconds. Positive values delay subtitles. A change lasts
-/// until the source ends or is replaced.
+/// Subtitle delay in seconds. Positive values delay subtitles. A change during
+/// playback is undone when mpv unloads the file.
 pub const SUBTITLE_DELAY: Setting<f64> = Setting::new("sub-delay");
 /// Subtitle size factor. 1 is the normal size.
 pub const SUBTITLE_SCALE: Setting<f64> = Setting::new("sub-scale");

@@ -16,12 +16,12 @@ const MINIMUM_API: (c_ulong, c_ulong) = (2, if cfg!(target_os = "windows") { 6 }
 
 pub const EVENT_NONE: c_int = 0;
 pub const EVENT_SHUTDOWN: c_int = 1;
-pub const EVENT_LOG_MESSAGE: c_int = 2;
 pub const EVENT_COMMAND_REPLY: c_int = 5;
 pub const EVENT_START_FILE: c_int = 6;
 pub const EVENT_END_FILE: c_int = 7;
 pub const EVENT_FILE_LOADED: c_int = 8;
 pub const EVENT_IDLE: c_int = 11;
+pub const EVENT_SEEK: c_int = 20;
 
 pub const END_FILE_REASON_EOF: c_int = 0;
 pub const END_FILE_REASON_ERROR: c_int = 4;
@@ -62,17 +62,6 @@ pub struct Event {
     pub error: c_int,
     pub reply_userdata: u64,
     pub data: *mut c_void,
-}
-
-pub const LOG_LEVEL_WARN: c_int = 30;
-pub const LOG_LEVEL_INFO: c_int = 40;
-
-#[repr(C)]
-pub struct EventLogMessage {
-    pub prefix: *const c_char,
-    pub level: *const c_char,
-    pub text: *const c_char,
-    pub log_level: c_int,
 }
 
 /// `mpv_event_end_file`. Only ever read through a pointer.
@@ -195,8 +184,6 @@ api! {
         fn(*mut Handle, u64, *mut *const c_char) -> c_int;
     get_property_string = "mpv_get_property_string":
         fn(*mut Handle, *const c_char) -> *mut c_char;
-    request_log_messages = "mpv_request_log_messages":
-        fn(*mut Handle, *const c_char) -> c_int;
     wait_event = "mpv_wait_event": fn(*mut Handle, c_double) -> *mut Event;
     wakeup = "mpv_wakeup": fn(*mut Handle);
     render_context_create = "mpv_render_context_create":

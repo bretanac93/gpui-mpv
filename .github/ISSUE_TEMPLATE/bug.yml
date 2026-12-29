@@ -39,5 +39,5 @@ body:
     id: log
     attributes:
       label: Log
-      description: Your app's log at the debug level, with the targets `gpui_mpv` and `mpv`. Read it before you post it.
+      description: Your app's log at the debug level, with the target `gpui_mpv`. For playback problems, also mpv's own log, which its `log-file` option writes. It contains addresses, file names and HTTP headers with their tokens. Remove them before you post it.
       render: text

@@ -6,7 +6,6 @@ pub mod engine;
     expect(dead_code, reason = "Windows does not use the render API")
 )]
 pub mod ffi;
-mod log;
 
 use std::sync::{Mutex, MutexGuard};
 

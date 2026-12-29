@@ -61,9 +61,20 @@
 //!   LGPL requirements before distribution. An LGPL build of mpv requires
 //!   `-Dgpl=false` and an FFmpeg build without GPL components.
 //!
-//! mpv's own configuration, scripts and yt-dlp support are disabled. Its log is
-//! forwarded to the [`log`](https://docs.rs/log) crate under the target `mpv`,
-//! excluding messages that could reveal what is played.
+//! mpv's own configuration, scripts and yt-dlp support are disabled. Its log
+//! can name what is played, so it isn't forwarded. To write it to a file, give
+//! mpv's `log-file` option to [`PlayerOptions::with`]:
+//!
+//! ```
+//! # use gpui_mpv::{PlayerOptions, settings::Setting};
+//! # fn example(path: &str) {
+//! const LOG_FILE: Setting<String> = Setting::new("log-file");
+//! let options = PlayerOptions::new().with(LOG_FILE, path);
+//! # }
+//! ```
+//!
+//! **That file contains the addresses and HTTP headers of sources, including
+//! any tokens and passwords in them.**
 //!
 //! # Examples
 //!
@@ -158,9 +169,10 @@
 //!
 //! # Known limits
 //!
-//! - Linux needs a Wayland compositor with `wl_compositor` 4, `wl_subcompositor`,
-//!   `wp_viewporter` and `wp_presentation`. X11 is not supported. The display is
-//!   kept on only if the compositor has `zwp_idle_inhibit_manager_v1`.
+//! - Linux needs a Wayland compositor with `wl_compositor` 4 or later,
+//!   `wl_subcompositor`, `wp_viewporter` and `wp_presentation`. X11 is not
+//!   supported. The display is kept on only if the compositor has
+//!   `zwp_idle_inhibit_manager_v1`.
 //! - On Windows, a scrolling parent doesn't crop the video.
 //! - On macOS, the picture briefly stops while the window enters or leaves
 //!   fullscreen.

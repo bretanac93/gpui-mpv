@@ -33,13 +33,13 @@ impl SourceId {
 ///     .with(AUDIO_DELAY, 0.2);
 /// ```
 ///
-/// The address and headers are never logged, and are omitted from `Debug`
-/// output.
+/// gpui-mpv never logs the address and headers, and omits them from `Debug`
+/// output. mpv writes them to its `log-file`, if you set that.
 #[derive(Clone, PartialEq)]
 pub struct Source {
     pub(crate) address: OsString,
     pub(crate) headers: Vec<(String, String)>,
-    pub(crate) settings: Vec<(String, String)>,
+    settings: Vec<(String, String)>,
 }
 
 impl Source {
@@ -76,11 +76,6 @@ impl Source {
     pub fn with<T: Value>(mut self, setting: Setting<T>, value: impl Into<T>) -> Self {
         self.settings.push(setting.assign(value));
         self
-    }
-
-    /// The names of the options that mpv restores after this source.
-    pub(crate) fn overrides(&self) -> impl Iterator<Item = String> {
-        self.settings.iter().map(|(name, _)| name.clone())
     }
 
     /// The options in the form that mpv's `loadfile` takes.

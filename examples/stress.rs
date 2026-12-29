@@ -29,11 +29,15 @@ async fn wait(cx: &AsyncWindowContext, milliseconds: u64) {
 }
 
 async fn measure(player: &Entity<Player>, cx: &mut AsyncWindowContext) -> anyhow::Result<()> {
-    wait(cx, 4_000).await;
-    let state = player.read_with(cx, |player, _| player.state().clone());
-    if let Some(error) = state.error {
-        return Err(error.into());
+    // Until it plays, and then until the window has settled.
+    for _ in 0..100 {
+        let drawn = player.read_with(cx, |player, _| player.presentation_stats().drawn);
+        if drawn > 0 {
+            break;
+        }
+        wait(cx, 200).await;
     }
+    wait(cx, 3_000).await;
     for name in ["resize", "fullscreen"] {
         let before = player.read_with(cx, |player, _| {
             player.reset_presentation_timing();
@@ -52,6 +56,10 @@ async fn measure(player: &Entity<Player>, cx: &mut AsyncWindowContext) -> anyhow
             }
         }
         let after = player.read_with(cx, |player, _| player.presentation_stats());
+        let state = player.read_with(cx, |player, _| player.state().clone());
+        if let Some(error) = state.error {
+            return Err(error.into());
+        }
         anyhow::ensure!(after.drawn > before.drawn, "no frames were reported");
         println!(
             "{name}: {} drawn, {} skipped, longest gap {:?}, slowest frame {:?}, \

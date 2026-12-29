@@ -16,7 +16,9 @@ use crate::{
     player::SHUTDOWN_TIMEOUT,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
-use gpui::{App, Bounds, EntityId, IntoElement, Pixels, Window, WindowBackgroundAppearance};
+use gpui::{
+    App, Bounds, EntityId, Global, IntoElement, Pixels, Window, WindowBackgroundAppearance,
+};
 use khronos_egl as egl;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use std::{
@@ -24,7 +26,7 @@ use std::{
     ptr,
     rc::Rc,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
@@ -148,25 +150,61 @@ impl Shared {
         self.requested.notify_all();
     }
 
-    /// Stops the render thread and waits for it, however long it takes. Calls
-    /// `overdue` once if that is longer than `timeout`.
-    fn finish(&self, timeout: Duration, overdue: impl FnOnce()) {
-        self.request(|requests| requests.stop = true);
-        let requests = lock(&self.requests);
+    /// Waits for the render thread, however long it takes.
+    fn finish(&self) {
+        let is_running = |requests: &mut Requests| !requests.finished;
         let (requests, result) = self
             .requested
-            .wait_timeout_while(requests, timeout, |requests| !requests.finished)
+            .wait_timeout_while(lock(&self.requests), SHUTDOWN_TIMEOUT, is_running)
             .expect("no thread panics while it holds the lock");
-        drop(requests);
         if result.timed_out() {
-            overdue();
+            log::error!("waiting for the graphics driver to finish a frame");
         }
-        let requests = lock(&self.requests);
         drop(
             self.requested
-                .wait_while(requests, |requests| !requests.finished)
+                .wait_while(requests, is_running)
                 .expect("no thread panics while it holds the lock"),
         );
+    }
+}
+
+/// What a render thread keeps for as long as it runs, which can be longer than
+/// its surface exists.
+struct RenderThread {
+    shared: Arc<Shared>,
+    link: Link,
+}
+
+/// Every render thread of the app.
+#[derive(Default)]
+struct RenderThreads(Vec<Weak<RenderThread>>);
+
+impl Global for RenderThreads {}
+
+impl RenderThreads {
+    fn add(thread: &Arc<RenderThread>, cx: &mut App) {
+        if !cx.has_global::<Self>() {
+            // gpui disconnects its display after this.
+            cx.on_app_quit(|cx| {
+                cx.global::<Self>().finish();
+                async {}
+            })
+            .detach();
+        }
+        let threads = &mut cx.default_global::<Self>().0;
+        threads.retain(|thread| thread.strong_count() > 0);
+        threads.push(Arc::downgrade(thread));
+    }
+
+    /// Stops all of them before it waits for any, or the others would play on
+    /// behind one that is stuck.
+    fn finish(&self) {
+        let running: Vec<_> = self.0.iter().filter_map(Weak::upgrade).collect();
+        for thread in &running {
+            thread.link.silence();
+            thread.shared.request(|requests| requests.stop = true);
+        }
+        running.iter().for_each(|thread| thread.shared.finish());
     }
 }
 
@@ -660,7 +698,7 @@ impl Surface {
         let display = DisplayPointer(display.display.as_ptr());
         let shared = Arc::new(Shared::default());
         // SAFETY: gpui just gave us both. The display stays connected until the
-        // app has quit, which `on_app_quit` below holds up for the render thread.
+        // app has quit, which `RenderThreads` holds up for the render thread.
         let video = unsafe { Video::new(display.0, parent.surface.as_ptr()) }?;
         let subsurface = video.subsurface.clone();
         // The video is below the window, so the window has to let it through.
@@ -680,32 +718,24 @@ impl Surface {
         let (width, height) = Geometry::new(area, window.scale_factor()).buffer;
         let size = (width.max(1), height.max(1));
         let (sender, finished) = mpsc::channel();
-        let link = Arc::new(link);
-        let waiting = (Arc::downgrade(&shared), Arc::downgrade(&link));
+        let running = Arc::new(RenderThread {
+            shared: shared.clone(),
+            link,
+        });
+        RenderThreads::add(&running, cx);
         thread::Builder::new().name("mpv-render".into()).spawn({
-            let shared = shared.clone();
             let finish = Finish {
                 shared: shared.clone(),
                 _finished: sender,
             };
             move || {
                 let _finish = finish;
-                if let Err(error) = render(&link, &display, video, &shared, size) {
+                let RenderThread { shared, link } = &*running;
+                if let Err(error) = render(link, &display, video, shared, size) {
                     link.surface_failed(&error);
                 }
             }
         })?;
-        // The surface can be gone by then, and its thread still be busy.
-        cx.on_app_quit(move |_| {
-            if let (Some(shared), Some(link)) = (waiting.0.upgrade(), waiting.1.upgrade()) {
-                shared.finish(SHUTDOWN_TIMEOUT, || {
-                    log::error!("waiting for the graphics driver to finish a frame");
-                    link.silence();
-                });
-            }
-            async {}
-        })
-        .detach();
         Ok(Self {
             awake,
             placement: Rc::new(Placement {
@@ -862,6 +892,7 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mpv::engine::Engine;
     use gpui::{bounds, point, px, size};
 
     #[test]
@@ -875,24 +906,38 @@ mod tests {
     }
 
     #[test]
-    fn finishing_waits_for_the_render_thread() {
-        let shared = Arc::new(Shared::default());
-        let (sender, finished) = mpsc::channel();
-        let finish = Finish {
-            shared: shared.clone(),
-            _finished: sender,
-        };
-        let (overdue, is_overdue) = mpsc::channel();
-        let thread = thread::spawn(move || {
-            is_overdue.recv().expect("it was not overdue");
-            thread::sleep(Duration::from_millis(50));
-            drop(finish);
-            Instant::now()
+    #[ignore = "needs libmpv"]
+    fn quitting_stops_every_player_and_waits() {
+        let engines = [(); 2].map(|_| Engine::new(&[("ao".into(), "null".into())], None).unwrap());
+        let running = engines.each_ref().map(|engine| {
+            Arc::new(RenderThread {
+                shared: Arc::default(),
+                link: engine.link().clone(),
+            })
         });
-        shared.finish(Duration::from_millis(10), || overdue.send(()).unwrap());
-        assert!(lock(&shared.requests).stop);
-        assert!(Instant::now() >= thread.join().unwrap(), "it did not wait");
-        assert_eq!(finished.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        let [stuck, other] = running.clone();
+        let thread = thread::spawn(move || {
+            // Here, so that a failure below doesn't leave the test waiting.
+            let [stuck, finish] = [&stuck, &other].map(|thread| Finish {
+                shared: thread.shared.clone(),
+                _finished: mpsc::channel().0,
+            });
+            // The first one is stuck until the second one is silent.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !other.link.state().muted {
+                assert!(Instant::now() < deadline, "it plays on");
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(lock(&other.shared.requests).stop);
+            drop(finish);
+            thread::sleep(Duration::from_millis(50));
+            let now = Instant::now();
+            drop(stuck);
+            now
+        });
+        RenderThreads(running.iter().map(Arc::downgrade).collect()).finish();
+        let end = Instant::now();
+        assert!(end >= thread.join().unwrap(), "it did not wait");
     }
 
     #[test]

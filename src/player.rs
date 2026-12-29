@@ -23,7 +23,7 @@ pub(crate) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Playback commands are asynchronous. Failures are reported through
 /// [`PlayerEvent`]. Dropping the player or closing its window stops playback.
 pub struct Player {
-    link: Link,
+    pub(crate) link: Link,
     state: Arc<PlaybackState>,
     shows_through_window: bool,
     /// `None` once playback has been shut down.
@@ -65,8 +65,10 @@ impl PlayerOptions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PlayerEvent {
-    /// A source has loaded, and its tracks are available. Sent for each entry
-    /// of a playlist.
+    /// A source has loaded. Sent for each entry of a playlist.
+    ///
+    /// [`Player::state`] is at least as new as the event, so it has the tracks
+    /// unless playback has already moved on.
     Loaded {
         /// What [`Player::load`] returned.
         id: SourceId,

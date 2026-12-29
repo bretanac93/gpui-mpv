@@ -395,7 +395,13 @@ fn an_event_comes_with_its_state(cx: &mut TestAppContext) {
     player.update(cx, |player, cx| {
         player.load(TRACKS).unwrap();
         // It loads after the player has last looked at the state.
-        thread::sleep(Duration::from_millis(500));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while player.link.state().tracks.is_empty() {
+            assert!(Instant::now() < deadline, "it doesn't load");
+            thread::sleep(Duration::from_millis(5));
+        }
+        // The event comes right after the state.
+        thread::sleep(Duration::from_millis(50));
         assert!(player.state().tracks.is_empty());
         assert!(player.deliver(cx));
     });
