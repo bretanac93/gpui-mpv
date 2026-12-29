@@ -3,9 +3,9 @@
 Play video in [gpui](https://github.com/zed-industries/gpui) apps with
 libmpv and draw your own controls on top.
 
-![Example player with controls over a video](docs/player.jpg)
+![Example player with controls over a video](https://raw.githubusercontent.com/bretanac93/gpui-mpv/master/docs/player.jpg)
 
-**Early days.** The API will change.
+The API is not yet stable and may change between releases.
 
 | System | Support |
 |---|---|
@@ -18,12 +18,23 @@ libmpv and draw your own controls on top.
 You need the shared library from mpv 0.40 or later at runtime, or 0.42
 on Windows. You can build without it.
 
-- **Linux**: Install the package providing `libmpv.so.2` (`mpv` on Arch).
+- **Linux**: Install the package providing `libmpv.so.2` (`mpv` on Arch,
+  `libmpv2` on Debian).
 - **macOS**: `brew install mpv`
 - **Windows**: Put `libmpv-2.dll` next to your executable.
 
-Your app can also [bring its own](src/lib.rs). To try another one, set
-`GPUI_MPV_LIBMPV` to its full path.
+You can also [bundle libmpv](https://docs.rs/gpui-mpv/latest/gpui_mpv/#libmpv)
+with your app. To override the library path, set `GPUI_MPV_LIBMPV` to the
+absolute path of the shared library.
+
+On Linux, the graphics driver needs EGL 1.5 and OpenGL 3.3. Building there
+also needs `pkg-config` and the development files of Wayland, xkbcommon,
+Fontconfig and FreeType. On Debian:
+
+```sh
+sudo apt install gcc pkg-config libwayland-dev libxkbcommon-dev \
+  libfontconfig-dev libfreetype-dev
+```
 
 ## Try it
 
@@ -67,7 +78,7 @@ VideoView::new(&self.player).child(controls)
   the video.
 
 See [examples/minimal.rs](examples/minimal.rs) for a complete app
-and the [crate documentation](src/lib.rs) for the API.
+and the [API documentation](https://docs.rs/gpui-mpv) for the API.
 
 ## Licence
 

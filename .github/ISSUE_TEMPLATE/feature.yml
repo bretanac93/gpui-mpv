@@ -1,5 +1,5 @@
 name: Feature
-description: Something is missing or awkward
+description: Suggest a new feature or an improvement to the API
 labels: [enhancement]
 body:
   - type: textarea
@@ -12,4 +12,4 @@ body:
     id: today
     attributes:
       label: How do you do it today?
-      description: Such as through `Player::command` or your own `Setting`. Say what is awkward about it.
+      description: Describe your current approach, such as `Player::command` or a custom `Setting`, and its limitations.

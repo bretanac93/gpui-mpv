@@ -19,7 +19,7 @@ env:
 jobs:
   linux:
     runs-on: ubuntu-latest
-    # Ubuntu's mpv is too old for the library.
+    # Arch Linux provides the required libmpv version.
     container: archlinux:latest
     timeout-minutes: 30
     steps:
@@ -33,7 +33,6 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       - run: scripts/make-test-media.sh 40 tests
       - run: cargo test --locked -- --include-ignored
-      # As crates.io gets it.
       - run: cargo package --locked
 
   macos:
@@ -47,8 +46,6 @@ jobs:
       - run: scripts/make-test-media.sh 40 tests
       - run: cargo test --locked -- --include-ignored
 
-  # Without the tests that need libmpv, as no package manager has a new enough
-  # one as a DLL.
   windows:
     runs-on: windows-latest
     timeout-minutes: 30

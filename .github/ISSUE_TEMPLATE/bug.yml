@@ -1,16 +1,16 @@
 name: Bug
-description: Something doesn't work
+description: Report unexpected behaviour or playback problems
 labels: [bug]
 body:
   - type: markdown
     attributes:
       value: |
-        **Issues are public.** Leave out private URLs, tokens and file names, also in logs and screenshots.
+        **Issues are public.** Remove private URLs, tokens and file names from your report, including logs and screenshots.
   - type: textarea
     id: what
     attributes:
       label: What happens, and what did you expect?
-      description: Include the steps, and whether it also happens with `cargo run --release --example player -- FILE`.
+      description: Include steps to reproduce the problem, and whether it also occurs with `cargo run --release --example player -- FILE`.
     validations:
       required: true
   - type: dropdown
@@ -24,7 +24,7 @@ body:
     id: versions
     attributes:
       label: Versions and hardware
-      description: The example's stats, on the `i` key, have mpv's version and the video's format.
+      description: Press `i` in the player example to display the mpv version and video format.
       value: |
         - gpui-mpv:
         - OS version:
