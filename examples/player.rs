@@ -1,4 +1,4 @@
-//! A small player: a window, controls and keys. The same on every OS.
+//! A video player with on-screen controls and keyboard shortcuts.
 //!
 //! `cargo run --release --example player -- film.mkv`, or `-` to read the source
 //! from standard input, which keeps a private URL out of the process list.
@@ -13,13 +13,12 @@ extern crate gpui_fast as gpui;
 extern crate gpui_platform_fast as gpui_platform;
 
 use gpui::{
-    App, AsyncWindowContext, Bounds, Context, Entity, FocusHandle, KeyBinding, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Task, WeakEntity, Window, WindowBounds,
-    WindowOptions, actions, canvas, div, prelude::*, px, relative, rgba, size,
+    App, Bounds, Context, Entity, FocusHandle, KeyBinding, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Window, WindowBounds, WindowOptions, actions, canvas,
+    div, prelude::*, px, relative, rgba, size,
 };
 use gpui_mpv::{
-    PlaybackState, Player, PlayerEvent, PlayerOptions, PresentationStats, TrackKind, VideoView,
-    Watch,
+    PlaybackState, Player, PlayerEvent, PlayerOptions, TrackKind, VideoView, Watch,
     settings::{MIXER_NAME, SUBTITLE_DELAY},
 };
 use std::{
@@ -61,7 +60,6 @@ struct PlayerView {
     /// The position being dragged to, as a fraction of the duration.
     dragging: Option<f64>,
     subtitle_delay: Watch<f64>,
-    _stress_test: Option<Task<()>>,
 }
 
 impl PlayerView {
@@ -77,11 +75,6 @@ impl PlayerView {
             _ => {}
         })
         .detach();
-        let stress_test = std::env::var_os("GPUI_MPV_STRESS_TEST").map(|_| {
-            cx.spawn_in(window, async move |this, cx| {
-                stress_test(this, cx).await.ok();
-            })
-        });
         Self {
             subtitle_delay: player.read(cx).watch(SUBTITLE_DELAY),
             player,
@@ -89,7 +82,6 @@ impl PlayerView {
             show_stats: false,
             seek_bar: Rc::default(),
             dragging: None,
-            _stress_test: stress_test,
         }
     }
 
@@ -278,7 +270,7 @@ impl PlayerView {
                 ),
                 format!("drawn: {}, skipped: {}", surface.drawn, surface.skipped),
                 format!(
-                    "since opened: longest gap {} ms, slowest frame {} ms",
+                    "since timing reset: longest gap {} ms, slowest frame {} ms",
                     surface.longest_gap.as_millis(),
                     surface.slowest_frame.as_millis()
                 ),
@@ -344,71 +336,6 @@ impl Render for PlayerView {
                     .child(self.render_controls(cx)),
             )
     }
-}
-
-/// Resizes the window ten times in six seconds, then goes fullscreen and back,
-/// and prints how frames were presented during each. The same on every OS.
-async fn stress_test(
-    view: WeakEntity<PlayerView>,
-    cx: &mut AsyncWindowContext,
-) -> anyhow::Result<()> {
-    let wait =
-        |cx: &AsyncWindowContext, ms| cx.background_executor().timer(Duration::from_millis(ms));
-    let start = |view: &WeakEntity<PlayerView>, cx: &mut AsyncWindowContext| {
-        view.update(cx, |view, cx| {
-            let player = view.player.read(cx);
-            player.reset_presentation_timing();
-            player.presentation_stats()
-        })
-    };
-    let report = |view: &WeakEntity<PlayerView>,
-                  cx: &mut AsyncWindowContext,
-                  name,
-                  before: PresentationStats| {
-        view.update_in(cx, |view, window, cx| {
-            let after = view.player.read(cx).presentation_stats();
-            eprintln!(
-                "{name}: {} drawn, {} skipped, longest gap {} ms, slowest frame {} ms, \
-                 {} shown, {} discarded, longest gap on screen {} ms, window {} by {}, {}",
-                after.drawn - before.drawn,
-                after.skipped - before.skipped,
-                after.longest_gap.as_millis(),
-                after.slowest_frame.as_millis(),
-                after.shown - before.shown,
-                after.discarded - before.discarded,
-                after.longest_shown_gap.as_millis(),
-                window.bounds().size.width,
-                window.bounds().size.height,
-                if window.is_window_active() {
-                    "focused"
-                } else {
-                    "unfocused"
-                },
-            );
-        })
-    };
-
-    // On Wayland only the compositor can really resize a window, so there a
-    // script does it, starting when it reads the line below.
-    let external = std::env::var("GPUI_MPV_STRESS_TEST").is_ok_and(|value| value == "external");
-    wait(cx, 4_000).await;
-    let before = start(&view, cx)?;
-    eprintln!("stress test: resizing");
-    for step in 0..10 {
-        let shrink = if step % 2 == 0 { 300. } else { 0. };
-        if !external {
-            cx.update(|window, _| window.resize(size(px(1280. - shrink), px(720. - shrink / 2.))))?;
-        }
-        wait(cx, 600).await;
-    }
-    report(&view, cx, "resize", before)?;
-
-    let before = start(&view, cx)?;
-    for _ in 0..2 {
-        cx.update(|window, _| window.toggle_fullscreen())?;
-        wait(cx, 2_500).await;
-    }
-    report(&view, cx, "fullscreen", before)
 }
 
 /// Never includes the source, which can be a secret URL.

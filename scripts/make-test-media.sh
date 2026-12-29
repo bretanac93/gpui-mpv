@@ -1,7 +1,7 @@
 #!/bin/sh
 # Generates the test files into ./media (not tracked by git).
 # Usage: scripts/make-test-media.sh [seconds [tests]]
-# With `tests`, only the files that `cargo test` needs.
+# Pass `tests` to generate only the files required by `cargo test`.
 set -eu
 
 seconds="${1:-40}"

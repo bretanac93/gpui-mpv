@@ -3,11 +3,11 @@ name = "gpui-mpv"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "libmpv video below gpui content, with the app's own controls on top"
+description = "Video playback for gpui applications using libmpv, with custom controls and overlays"
 repository = "https://github.com/bretanac93/gpui-mpv"
 keywords = ["gpui", "mpv", "video", "player", "media"]
 categories = ["multimedia::video", "gui"]
-exclude = [".cargo", ".github", "docs", "scripts"]
+exclude = [".cargo", ".github", "CONTRIBUTING.md", "docs", "examples/stress.rs", "scripts"]
 
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin"]
@@ -30,8 +30,8 @@ gpui = { version = "0.3.0", features = ["test-support"] }
 gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-# Official gpui can't place a surface below its content on Windows. Cargo wants
-# another name here, so `lib.rs` renames it back.
+# Windows requires gpui-fast for native surface composition. `lib.rs` aliases
+# it as `gpui`.
 gpui_fast = { package = "gpui-fast", version = "0.1.25" }
 windows = { version = "0.62", features = [
     "Win32_Graphics_DirectComposition",
