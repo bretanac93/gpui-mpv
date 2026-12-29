@@ -9,20 +9,21 @@ libmpv and draw your own controls on top.
 
 | System | Status |
 |---|---|
-| Linux | Wayland only. Tested on Hyprland with NVIDIA. |
+| Linux | Wayland only. Tested on Hyprland with NVIDIA, and on GNOME and KDE in a virtual machine. |
 | Windows | Works with gpui-fast. Some tests dropped frames while the PC was in use. |
 | macOS | Tests pass in CI. The picture is still unchecked on a real Mac. |
 
 ## Requirements
 
-You need the shared library from mpv 0.42 or later at runtime.
-You can build without it.
+You need the shared library from mpv 0.40 or later at runtime, or 0.42
+on Windows. You can build without it.
 
 - **Linux**: Install the package providing `libmpv.so.2` (`mpv` on Arch).
 - **macOS**: `brew install mpv`
 - **Windows**: Put `libmpv-2.dll` next to your executable.
 
-If the library isn't found, set `GPUI_MPV_LIBMPV` to its full path.
+Your app can also [bring its own](src/lib.rs). To try another one, set
+`GPUI_MPV_LIBMPV` to its full path.
 
 ## Try it
 

@@ -6,10 +6,13 @@
 
 use crate::Error;
 use anyhow::{Result, anyhow, bail};
-use std::ffi::{CStr, c_char, c_double, c_int, c_ulong, c_void};
+use std::{
+    ffi::{CStr, c_char, c_double, c_int, c_ulong, c_void},
+    path::{Path, PathBuf},
+};
 
-/// Client API 2.6, which is mpv 0.42.
-const MINIMUM_API: (c_ulong, c_ulong) = (2, 6);
+/// mpv 0.40. On Windows 0.42, the first with `d3d11-output-mode`.
+const MINIMUM_API: (c_ulong, c_ulong) = (2, if cfg!(target_os = "windows") { 6 } else { 5 });
 
 pub const EVENT_SHUTDOWN: c_int = 1;
 pub const EVENT_LOG_MESSAGE: c_int = 2;
@@ -166,18 +169,28 @@ api! {
 }
 
 impl Api {
-    /// Loads libmpv from `GPUI_MPV_LIBMPV`, or from the usual places.
-    pub fn load() -> Result<Self> {
-        let candidates = match std::env::var("GPUI_MPV_LIBMPV") {
-            Ok(path) => vec![path],
-            Err(_) => default_names().iter().map(ToString::to_string).collect(),
+    /// Loads libmpv from `GPUI_MPV_LIBMPV`, or else from `path`, or else from the
+    /// usual places.
+    pub fn load(path: Option<&Path>) -> Result<Self> {
+        let candidates = match std::env::var_os("GPUI_MPV_LIBMPV") {
+            Some(path) => vec![path.into()],
+            None => path.map_or_else(default_paths, |path| vec![path.into()]),
         };
-        let library = candidates
-            .iter()
+        let library = candidates.iter().find_map(|path| {
             // SAFETY: libmpv and its dependencies have no load-time code that
             // needs anything from this process.
-            .find_map(|name| unsafe { libloading::Library::new(name) }.ok())
-            .ok_or(Error::LibmpvNotFound { tried: candidates })?;
+            unsafe { libloading::Library::new(path) }
+                .map_err(anyhow::Error::from)
+                // It can be there and still lack a library that it needs.
+                .inspect_err(|error| log::debug!("can't load {}: {error:#}", path.display()))
+                .ok()
+        });
+        let library = library.ok_or_else(|| Error::LibmpvNotFound {
+            tried: candidates
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect(),
+        })?;
         let api = Self::from_library(library)?;
 
         // SAFETY: The function takes no arguments and is always safe to call.
@@ -202,16 +215,24 @@ impl Api {
     }
 }
 
-fn default_names() -> &'static [&'static str] {
-    if cfg!(target_os = "macos") {
-        &[
+/// The app's own folder comes first, for apps that bring their own libmpv.
+fn default_paths() -> Vec<PathBuf> {
+    let (name, bundled, installed): (_, &[_], &[_]) = if cfg!(target_os = "macos") {
+        (
             "libmpv.2.dylib",
-            "/opt/homebrew/lib/libmpv.2.dylib",
-            "/usr/local/lib/libmpv.2.dylib",
-        ]
+            &["../Frameworks", "."],
+            &["/opt/homebrew/lib", "/usr/local/lib"],
+        )
     } else if cfg!(target_os = "windows") {
-        &["libmpv-2.dll"]
+        ("libmpv-2.dll", &["."], &[])
     } else {
-        &["libmpv.so.2"]
-    }
+        ("libmpv.so.2", &["lib", "../lib"], &[])
+    };
+    let program = std::env::current_exe().ok();
+    let folder = program.as_deref().and_then(Path::parent);
+    let bundled = bundled
+        .iter()
+        .filter_map(|place| Some(folder?.join(place).join(name)));
+    let installed = installed.iter().map(|place| Path::new(place).join(name));
+    bundled.chain([name.into()]).chain(installed).collect()
 }

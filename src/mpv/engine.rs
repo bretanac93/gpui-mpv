@@ -16,9 +16,10 @@ use std::{
     collections::BTreeSet,
     ffi::{CStr, CString, NulError, c_int},
     future::poll_fn,
+    path::Path,
     str::FromStr,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
@@ -32,6 +33,8 @@ const STATE_INTERVAL: Duration = Duration::from_millis(200);
 const OPTIONS: &[(&str, &str)] = &[
     ("hwdec", HARDWARE_DECODERS),
     ("keep-open", "yes"),
+    // Or the next source would start paused.
+    ("keep-open-pause", "no"),
     ("cache", "yes"),
     ("demuxer-max-bytes", "150MiB"),
     ("network-timeout", "30"),
@@ -105,6 +108,9 @@ enum Request {
 pub struct Core {
     pub api: Api,
     pub handle: *mut Handle,
+    /// Held while waking the player thread, which sets it to false before it
+    /// destroys the handle.
+    is_live: RwLock<bool>,
 }
 
 // SAFETY: libmpv's client API is thread-safe, and the handle is only destroyed
@@ -246,23 +252,27 @@ impl Link {
     }
 
     fn send(&self, request: Request) {
-        if self.requests.send(request).is_ok() {
-            // SAFETY: The player thread was still receiving, so the handle is
-            // live. It destroys the handle only after `Quit`, the last request.
+        let is_live = self.core.is_live.read().unwrap();
+        if *is_live && self.requests.send(request).is_ok() {
+            // SAFETY: The handle is live for as long as `is_live` is held.
             unsafe { (self.core.api.wakeup)(self.core.handle) };
         }
     }
 }
 
 impl Engine {
-    pub fn new(settings: &[(String, String)]) -> Result<Self> {
-        let api = Api::load()?;
+    pub fn new(settings: &[(String, String)], libmpv: Option<&Path>) -> Result<Self> {
+        let api = Api::load(libmpv)?;
         // SAFETY: The function has no preconditions.
         let handle = unsafe { (api.create)() };
         if handle.is_null() {
             bail!("libmpv could not create a player");
         }
-        let core = Arc::new(Core { api, handle });
+        let core = Arc::new(Core {
+            api,
+            handle,
+            is_live: RwLock::new(true),
+        });
         if let Err(error) = core.initialize(settings) {
             // SAFETY: Nothing else uses the handle yet, and nothing will.
             unsafe { (core.api.terminate_destroy)(handle) };
@@ -277,6 +287,7 @@ impl Engine {
             let shared = shared.clone();
             move || {
                 run(&core, &received, &shared);
+                *core.is_live.write().unwrap() = false;
                 // SAFETY: The surface is gone, so nothing uses the handle after this.
                 unsafe { (core.api.terminate_destroy)(core.handle) };
                 finish.send(()).ok();
@@ -327,7 +338,23 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
         // SAFETY: This is the only thread that waits for events.
         let event = unsafe { &*(core.api.wait_event)(core.handle, 0.1) };
         match event.event_id {
-            ffi::EVENT_SHUTDOWN => return,
+            ffi::EVENT_SHUTDOWN => {
+                // The app sent mpv's `quit`. The surface still uses the handle,
+                // so it has to stay until the player shuts down.
+                let error = PlaybackError::Other("mpv has quit".into());
+                *shared.state.lock().unwrap() = Arc::new(PlaybackState {
+                    error: Some(error.clone()),
+                    ..Default::default()
+                });
+                events.push(PlayerEvent::Failed(error));
+                shared.events.lock().unwrap().append(&mut events);
+                shared.wake_ui();
+                while requests
+                    .recv()
+                    .is_ok_and(|request| !matches!(request, Request::Quit))
+                {}
+                return;
+            }
             ffi::EVENT_FILE_LOADED => {
                 error = None;
                 ended = false;
@@ -656,7 +683,7 @@ mod tests {
         // Without a picture, a paused position is off by what is buffered.
         let silence = [("ao", "null"), ("ao-null-buffer", "0.02")];
         let silence = silence.map(|(name, value)| (name.into(), value.into()));
-        Engine::new(&[&silence, settings].concat())
+        Engine::new(&[&silence, settings].concat(), None)
     }
 
     /// Polls the state until `done` holds, for up to five seconds.
@@ -670,6 +697,23 @@ mod tests {
 
     fn selected(state: &PlaybackState, kind: TrackKind) -> Option<i64> {
         state.selected_track(kind).map(|track| track.id)
+    }
+
+    #[test]
+    #[ignore = "needs libmpv"]
+    fn quit_leaves_the_handle_to_the_surface() {
+        let engine = silent(&[]).unwrap();
+        engine.link().command(&["quit"]).unwrap();
+        wait_for(&engine, "the error", |s| s.error.is_some());
+        assert_eq!(
+            engine.finished.recv_timeout(Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "destroyed while the surface can use it"
+        );
+        let link = engine.link().clone();
+        assert!(engine.shut_down(Duration::from_secs(5)));
+        // Must not touch the handle, which is gone.
+        link.set("pause", "yes");
     }
 
     /// Runs without a surface, so mpv plays the audio and shows no video.
@@ -877,7 +921,7 @@ mod tests {
         let logged = LOG.0.lock().unwrap().join("\n");
         assert!(logged.contains("mpv: cplayer: "), "mpv logged nothing");
         for secret in [
-            "http:",
+            "http://",
             "127.0.0.1",
             "My Film",
             "My%20",

@@ -160,6 +160,8 @@ fn views_and_subscribers_hear_of_changes(cx: &mut TestAppContext) {
     });
     player.read_with(cx, |player, _| {
         assert_eq!((player.state().volume, player.state().speed), (100., 1.));
+        // mpv treats the end differently without a picture.
+        player.set(Setting::<String>::new("vo"), "null");
         player.pause();
         player.load(Source::new(TRACKS).start(12.)).unwrap();
     });
@@ -187,6 +189,12 @@ fn views_and_subscribers_hear_of_changes(cx: &mut TestAppContext) {
     wait_for(&player, cx, "the end", |s| s.ended);
     wait_until(cx, "the event", |_| events.borrow().len() == 2);
     assert_eq!(events.borrow()[1].0, PlayerEvent::Ended);
+
+    // As an app does for a playlist.
+    player.read_with(cx, |player, _| player.load(TRACKS).unwrap());
+    wait_for(&player, cx, "the next one to play", |s| {
+        !s.ended && s.position.is_some_and(|p| (0.2..5.).contains(&p))
+    });
 }
 
 #[gpui::test]
@@ -252,6 +260,15 @@ fn failures_have_a_type(cx: &mut TestAppContext) {
     cx.update(|window, cx| {
         let options = silent().with(SUBTITLE_SCALE, -5.);
         assert!(Player::open_with(options, window, cx).is_err());
+        // The variable would win.
+        if std::env::var_os("GPUI_MPV_LIBMPV").is_some() {
+            return;
+        }
+        let options = silent().libmpv("/nowhere/libmpv");
+        let Err(Error::LibmpvNotFound { tried }) = Player::open_with(options, window, cx) else {
+            panic!("another libmpv was used than the one asked for");
+        };
+        assert_eq!(tried, ["/nowhere/libmpv"]);
     });
 }
 

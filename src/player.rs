@@ -8,7 +8,7 @@ use crate::{
     settings::{Number, Property, Setting, Value},
     surface::Surface,
 };
-use std::{sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -31,16 +31,25 @@ pub struct Player {
     _subscriptions: [Subscription; 2],
 }
 
-/// Settings that a [`Player`] starts with.
+/// What a [`Player`] starts with.
 #[derive(Clone, Default)]
 pub struct PlayerOptions {
     settings: Vec<(String, String)>,
+    libmpv: Option<PathBuf>,
 }
 
 impl PlayerOptions {
     /// No settings, so the player has its default ones.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Uses the libmpv at this path, for an app that brings its own somewhere
+    /// that isn't [looked at anyway](crate#libmpv). The environment variable
+    /// `GPUI_MPV_LIBMPV` still wins, to try another one.
+    pub fn libmpv(mut self, path: impl Into<PathBuf>) -> Self {
+        self.libmpv = Some(path.into());
+        self
     }
 
     /// Adds a setting. mpv refusing one is an error of [`Player::open_with`].
@@ -84,7 +93,7 @@ impl Player {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<Entity<Self>> {
-        let engine = Engine::new(&options.settings)?;
+        let engine = Engine::new(&options.settings, options.libmpv.as_deref())?;
         let link = engine.link().clone();
         let surface = match Surface::attach(link.clone(), window, cx) {
             Ok(surface) => surface,

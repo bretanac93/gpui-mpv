@@ -31,10 +31,28 @@
 //!
 //! # libmpv
 //!
-//! Needs mpv 0.42 or later as a shared library. It is loaded when the first
-//! player opens, so it isn't needed to build. If the system's own isn't found,
-//! set `GPUI_MPV_LIBMPV` to the full path of one. On Windows, `libmpv-2.dll` can
-//! sit next to the program. Homebrew's is found on macOS.
+//! Needs mpv 0.40 or later as a shared library, or 0.42 on Windows. It is loaded
+//! when a player opens, so it isn't needed to build. The first of these is used:
+//!
+//! 1. The path in the environment variable `GPUI_MPV_LIBMPV`.
+//! 2. The path given to [`PlayerOptions::libmpv`].
+//! 3. The one that comes with the app: `libmpv-2.dll` next to the program on
+//!    Windows, `libmpv.2.dylib` in `Contents/Frameworks` on macOS, and
+//!    `libmpv.so.2` in `lib` or `../lib` from the program on Linux.
+//! 4. The system's, or Homebrew's.
+//!
+//! ## Shipping it with your app
+//!
+//! - It needs its own libraries too, such as FFmpeg's. On Linux and macOS they
+//!   have to be found from where you put it, through a relative run path
+//!   (`$ORIGIN` or `@loader_path`). On Linux, depending on the distribution's mpv
+//!   package or a Flatpak is often easier.
+//! - On macOS, sign it and its libraries along with the app. With the hardened
+//!   runtime, macOS otherwise refuses to load them.
+//! - **Its licence becomes your concern.** mpv and FFmpeg are GPL or LGPL,
+//!   depending on how they were built. A GPL build puts the GPL's terms on what
+//!   you ship. mpv's `-Dgpl=false` makes an LGPL one, which also needs an FFmpeg
+//!   without GPL parts.
 //!
 //! mpv's own configuration, scripts and yt-dlp support are switched off. Its log
 //! goes to the [`log`](https://docs.rs/log) crate under the target `mpv`,

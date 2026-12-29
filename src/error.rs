@@ -6,7 +6,7 @@
 pub enum Error {
     /// libmpv is not installed, or not where this crate looks for it.
     #[error(
-        "libmpv was not found (tried {}). Install mpv 0.42 or later, \
+        "libmpv was not found (tried {}). Install mpv, \
          or set GPUI_MPV_LIBMPV to the library's path.",
         .tried.join(", ")
     )]
@@ -15,7 +15,7 @@ pub enum Error {
         tried: Vec<String>,
     },
     /// libmpv is there, but its version doesn't fit.
-    #[error("libmpv is too old: {found}. mpv 0.42 or a later one with the same API is needed.")]
+    #[error("libmpv does not fit: {found}. mpv 0.40 or later is needed, and on Windows 0.42.")]
     LibmpvUnsupported {
         /// Its version.
         found: String,
