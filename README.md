@@ -35,11 +35,9 @@ cargo run --release --example minimal -- film.mkv
 
 ## Usage
 
-The crate isn't on crates.io yet. Add it from Git.
-
 ```toml
 [dependencies]
-gpui-mpv = { git = "https://github.com/bretanac93/gpui-mpv" }
+gpui-mpv = "0.1"
 ```
 
 Windows needs [gpui-fast](https://github.com/longbridge/gpui-fast)

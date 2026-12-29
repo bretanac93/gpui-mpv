@@ -8,8 +8,6 @@ repository = "https://github.com/bretanac93/gpui-mpv"
 keywords = ["gpui", "mpv", "video", "player", "media"]
 categories = ["multimedia::video", "gui"]
 exclude = [".cargo", ".github", "docs", "scripts"]
-# Until it has run on a Mac.
-publish = false
 
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin"]
