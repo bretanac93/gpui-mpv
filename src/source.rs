@@ -13,7 +13,7 @@ use std::{
 /// Each call to [`Player::load`](crate::Player::load) returns a unique ID, even
 /// when loading the same address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SourceId(u64);
+pub struct SourceId(pub(crate) u64);
 
 impl SourceId {
     pub(crate) fn next() -> Self {
@@ -39,7 +39,7 @@ impl SourceId {
 pub struct Source {
     pub(crate) address: OsString,
     pub(crate) headers: Vec<(String, String)>,
-    settings: Vec<(String, String)>,
+    pub(crate) settings: Vec<(String, String)>,
 }
 
 impl Source {
@@ -76,6 +76,11 @@ impl Source {
     pub fn with<T: Value>(mut self, setting: Setting<T>, value: impl Into<T>) -> Self {
         self.settings.push(setting.assign(value));
         self
+    }
+
+    /// The names of the options that mpv restores after this source.
+    pub(crate) fn overrides(&self) -> impl Iterator<Item = String> {
+        self.settings.iter().map(|(name, _)| name.clone())
     }
 
     /// The options in the form that mpv's `loadfile` takes.

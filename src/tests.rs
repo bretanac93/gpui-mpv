@@ -333,6 +333,30 @@ fn a_player_ends_with_its_window_or_when_dropped(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui::test]
+#[ignore = "needs libmpv and scripts/make-test-media.sh"]
+fn a_stuck_surface_does_not_keep_the_window(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let player = view.read_with(cx, |view, _| view.player.clone());
+    player.read_with(cx, |player, _| player.load(TRACKS).unwrap());
+    wait_for(&player, cx, "playback", |s| s.position > Some(0.));
+    let (finish, finished) = std::sync::mpsc::channel();
+    player.read_with(cx, |player, _| {
+        player.surface().seen.stuck.set(Some(finished));
+    });
+    cx.update(|window, _| window.remove_window());
+    cx.cx.run_until_parked();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !player.read_with(&cx.cx, |player, _| {
+        player.state().muted && player.state().source.is_none()
+    }) {
+        assert!(Instant::now() < deadline, "it plays on");
+        thread::sleep(Duration::from_millis(5));
+        cx.cx.run_until_parked();
+    }
+    finish.send(()).unwrap();
+}
+
 /// Files on Linux can have such names, and mpv takes them.
 #[cfg(target_os = "linux")]
 #[gpui::test]
@@ -352,6 +376,30 @@ fn paths_do_not_have_to_be_text(cx: &mut TestAppContext) {
     }));
     std::fs::remove_file(&path).unwrap();
     result.unwrap();
+}
+
+#[gpui::test]
+#[ignore = "needs libmpv and scripts/make-test-media.sh"]
+fn an_event_comes_with_its_state(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let player = view.read_with(cx, |view, _| view.player.clone());
+    let tracks = Rc::new(RefCell::new(Vec::new()));
+    let _subscription = cx.update(|_, cx| {
+        let tracks = tracks.clone();
+        cx.subscribe(&player, move |player, _: &PlayerEvent, cx| {
+            tracks
+                .borrow_mut()
+                .push(player.read(cx).state().tracks.len());
+        })
+    });
+    player.update(cx, |player, cx| {
+        player.load(TRACKS).unwrap();
+        // It loads after the player has last looked at the state.
+        thread::sleep(Duration::from_millis(500));
+        assert!(player.state().tracks.is_empty());
+        assert!(player.deliver(cx));
+    });
+    assert_eq!(*tracks.borrow(), [4]);
 }
 
 #[gpui::test]

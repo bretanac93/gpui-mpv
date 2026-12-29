@@ -13,6 +13,7 @@ use crate::{
         ffi::{self, OpenGlFbo, OpenGlInitParams, RenderContext, RenderParam},
         lock,
     },
+    player::SHUTDOWN_TIMEOUT,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use gpui::{App, Bounds, EntityId, IntoElement, Pixels, Window, WindowBackgroundAppearance};
@@ -25,7 +26,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread,
     time::{Duration, Instant},
@@ -120,6 +121,8 @@ struct Requests {
     frame: bool,
     stop: bool,
     geometry: Geometry,
+    /// The render thread has let go of gpui's display.
+    finished: bool,
 }
 
 #[derive(Default)]
@@ -142,7 +145,40 @@ struct Shared {
 impl Shared {
     fn request(&self, change: impl FnOnce(&mut Requests)) {
         change(&mut lock(&self.requests));
-        self.requested.notify_one();
+        self.requested.notify_all();
+    }
+
+    /// Stops the render thread and waits for it, however long it takes. Calls
+    /// `overdue` once if that is longer than `timeout`.
+    fn finish(&self, timeout: Duration, overdue: impl FnOnce()) {
+        self.request(|requests| requests.stop = true);
+        let requests = lock(&self.requests);
+        let (requests, result) = self
+            .requested
+            .wait_timeout_while(requests, timeout, |requests| !requests.finished)
+            .expect("no thread panics while it holds the lock");
+        drop(requests);
+        if result.timed_out() {
+            overdue();
+        }
+        let requests = lock(&self.requests);
+        drop(
+            self.requested
+                .wait_while(requests, |requests| !requests.finished)
+                .expect("no thread panics while it holds the lock"),
+        );
+    }
+}
+
+/// Tells that the render thread is done, even if it panicked.
+struct Finish {
+    shared: Arc<Shared>,
+    _finished: Sender<()>,
+}
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        self.shared.request(|requests| requests.finished = true);
     }
 }
 
@@ -548,8 +584,8 @@ impl Drop for MpvContext {
 /// gpui's `wl_display`, for the render thread.
 struct DisplayPointer(*mut c_void);
 
-// SAFETY: libwayland's display is made for use from several threads, and gpui
-// disconnects it only after `Surface::shut_down`, which waits for the thread.
+// SAFETY: libwayland's display is made for use from several threads. gpui
+// disconnects it only after the app has quit, which waits for the render thread.
 unsafe impl Send for DisplayPointer {}
 
 /// The surface as gpui's elements see it.
@@ -613,7 +649,7 @@ pub struct Surface {
 }
 
 impl Surface {
-    pub fn attach(link: Link, window: &mut Window, _: &mut App) -> Result<Self> {
+    pub fn attach(link: Link, window: &mut Window, cx: &mut App) -> Result<Self> {
         let handles = (
             HasDisplayHandle::display_handle(window)?.as_raw(),
             HasWindowHandle::window_handle(window)?.as_raw(),
@@ -623,8 +659,8 @@ impl Surface {
         };
         let display = DisplayPointer(display.display.as_ptr());
         let shared = Arc::new(Shared::default());
-        // SAFETY: gpui just gave us both. It disconnects the display only
-        // after the app has shut this surface down.
+        // SAFETY: gpui just gave us both. The display stays connected until the
+        // app has quit, which `on_app_quit` below holds up for the render thread.
         let video = unsafe { Video::new(display.0, parent.surface.as_ptr()) }?;
         let subsurface = video.subsurface.clone();
         // The video is below the window, so the window has to let it through.
@@ -643,16 +679,33 @@ impl Surface {
         let area = Bounds::new(Default::default(), window.viewport_size());
         let (width, height) = Geometry::new(area, window.scale_factor()).buffer;
         let size = (width.max(1), height.max(1));
-        let (finish, finished) = mpsc::channel();
+        let (sender, finished) = mpsc::channel();
+        let link = Arc::new(link);
+        let waiting = (Arc::downgrade(&shared), Arc::downgrade(&link));
         thread::Builder::new().name("mpv-render".into()).spawn({
             let shared = shared.clone();
+            let finish = Finish {
+                shared: shared.clone(),
+                _finished: sender,
+            };
             move || {
+                let _finish = finish;
                 if let Err(error) = render(&link, &display, video, &shared, size) {
                     link.surface_failed(&error);
                 }
-                finish.send(()).ok();
             }
         })?;
+        // The surface can be gone by then, and its thread still be busy.
+        cx.on_app_quit(move |_| {
+            if let (Some(shared), Some(link)) = (waiting.0.upgrade(), waiting.1.upgrade()) {
+                shared.finish(SHUTDOWN_TIMEOUT, || {
+                    log::error!("waiting for the graphics driver to finish a frame");
+                    link.silence();
+                });
+            }
+            async {}
+        })
+        .detach();
         Ok(Self {
             awake,
             placement: Rc::new(Placement {
@@ -695,18 +748,17 @@ impl Surface {
         timing.last_shown = None;
     }
 
-    /// Waits for the render thread, however long it takes: it uses gpui's
-    /// display, which can be gone once this returns.
+    /// Stops the render thread. If that takes longer than `timeout`, returns what
+    /// tells when it has finished.
     pub fn shut_down(mut self, timeout: Duration) -> Result<(), Receiver<()>> {
         // Before the window goes, which it belongs to.
         self.keep_awake(false);
         self.shared.request(|requests| requests.stop = true);
-        if let Err(RecvTimeoutError::Timeout) = self.finished.recv_timeout(timeout) {
-            log::error!("still waiting for the graphics driver to finish a frame");
-            // An error means that the thread is gone too.
-            self.finished.recv().ok();
+        match self.finished.recv_timeout(timeout) {
+            Err(RecvTimeoutError::Timeout) => Err(self.finished),
+            // Disconnected means that the thread is done.
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -820,6 +872,27 @@ mod tests {
         assert_eq!(geometry.size, (101, 51));
         assert_eq!(geometry.buffer, (152, 77));
         assert!(!geometry.is_hidden());
+    }
+
+    #[test]
+    fn finishing_waits_for_the_render_thread() {
+        let shared = Arc::new(Shared::default());
+        let (sender, finished) = mpsc::channel();
+        let finish = Finish {
+            shared: shared.clone(),
+            _finished: sender,
+        };
+        let (overdue, is_overdue) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            is_overdue.recv().expect("it was not overdue");
+            thread::sleep(Duration::from_millis(50));
+            drop(finish);
+            Instant::now()
+        });
+        shared.finish(Duration::from_millis(10), || overdue.send(()).unwrap());
+        assert!(lock(&shared.requests).stop);
+        assert!(Instant::now() >= thread.join().unwrap(), "it did not wait");
+        assert_eq!(finished.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 
     #[test]

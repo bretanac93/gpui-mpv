@@ -11,7 +11,7 @@ use crate::{
 };
 use std::{ffi::OsStr, fmt, path::PathBuf, sync::Arc, time::Duration};
 
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Plays one video at a time in a window. [`VideoView`](crate::VideoView) shows it.
 ///
@@ -170,12 +170,15 @@ impl Player {
             _refresh: cx.spawn(async move |this, cx| {
                 loop {
                     changes.changed().await;
-                    // Each in an update of its own. A subscriber can load another
-                    // source, and then the events after that are out of date.
-                    let Ok(()) = this.update(cx, Self::refresh) else {
-                        break;
-                    };
-                    while let Ok(true) = this.update(cx, Self::emit_next) {}
+                    // Each event has an update of its own. A subscriber can load
+                    // another source, which makes the events after that obsolete.
+                    loop {
+                        match this.update(cx, Self::deliver) {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(_) => return,
+                        }
+                    }
                 }
             }),
             _subscriptions: [
@@ -197,10 +200,13 @@ impl Player {
         }))
     }
 
-    /// Whether there was an event.
-    fn emit_next(&mut self, cx: &mut Context<Self>) -> bool {
-        let event = self.link.next_event();
-        event.map(|event| cx.emit(event)).is_some()
+    /// Emits the next event, if any, along with a state that is at least as new.
+    pub(crate) fn deliver(&mut self, cx: &mut Context<Self>) -> bool {
+        // Subscribers run after this update, and before the views that the state
+        // notifies.
+        let event = self.link.next_event().map(|event| cx.emit(event));
+        self.refresh(cx);
+        event.is_some()
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -408,7 +414,8 @@ impl Player {
     /// reads this while rendering is rendered again when it changes.
     ///
     /// Returns `None` until the first value arrives, and while the value is
-    /// unavailable. A [`Property`] is unavailable while no source is loaded.
+    /// unavailable. A property of the source, such as its chapter, is unavailable
+    /// while no source is loaded.
     pub fn get<T: Value>(&self, watch: &Watch<T>) -> Option<T> {
         let value = self.state.watched.0.get(watch.property.name())?;
         value.as_deref().and_then(T::from_mpv)
