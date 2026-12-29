@@ -50,6 +50,8 @@ impl Source {
         self
     }
 
+    /// Changes a setting while this source plays. What it was before comes back
+    /// afterwards.
     pub fn with<T: Value>(mut self, setting: Setting<T>, value: impl Into<T>) -> Self {
         self.settings.push(setting.assign(value));
         self

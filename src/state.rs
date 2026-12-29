@@ -13,6 +13,7 @@ pub struct PlaybackState {
     pub duration: Option<f64>,
     /// In seconds, how far the source has been read ahead without a gap.
     pub buffered_to: Option<f64>,
+    /// The player is paused. This stays so when another source loads.
     pub paused: bool,
     /// A source is on its way, and its duration and tracks are not known yet.
     pub loading: bool,
@@ -22,12 +23,15 @@ pub struct PlaybackState {
     pub ended: bool,
     /// In percent. 100 leaves the source's volume as it is.
     pub volume: f64,
+    /// The sound is off, whatever the volume.
     pub muted: bool,
     /// 1 is the normal speed.
     pub speed: f64,
+    /// All tracks of the source. Empty until it has loaded.
     pub tracks: Vec<Track>,
     /// Why playback failed.
     pub error: Option<PlaybackError>,
+    /// Details for a stats overlay or a bug report.
     pub diagnostics: Diagnostics,
     /// What `Player::get` was asked for, by mpv's names.
     pub(crate) watched: BTreeMap<String, Option<String>>,
@@ -72,10 +76,12 @@ impl PlaybackState {
         self.diagnostics.width.is_some() && !self.paused && !self.ended
     }
 
+    /// The tracks of one kind, such as for a subtitle menu.
     pub fn tracks_of(&self, kind: TrackKind) -> impl Iterator<Item = &Track> + Clone {
         self.tracks.iter().filter(move |track| track.kind == kind)
     }
 
+    /// The track of a kind that plays, if any.
     pub fn selected_track(&self, kind: TrackKind) -> Option<&Track> {
         self.tracks_of(kind).find(|track| track.selected)
     }
@@ -87,9 +93,13 @@ impl PlaybackState {
 pub struct Track {
     /// Unique among the tracks of the same kind.
     pub id: i64,
+    /// What the track holds.
     pub kind: TrackKind,
+    /// As the source has it, which is mostly a code such as `eng`.
     pub language: Option<String>,
+    /// The name that the source gives it.
     pub title: Option<String>,
+    /// It is the one of its kind that plays.
     pub selected: bool,
 }
 
@@ -105,9 +115,13 @@ impl fmt::Display for Track {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// What a [`Track`] holds.
 pub enum TrackKind {
+    /// Pictures.
     Video,
+    /// Sound.
     Audio,
+    /// Text or images over the video.
     Subtitle,
 }
 
@@ -117,12 +131,15 @@ pub enum TrackKind {
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Diagnostics {
+    /// The version of the libmpv in use.
     pub mpv_version: Option<String>,
+    /// The video's codec, such as `hevc`.
     pub codec: Option<String>,
     /// In pixels.
     pub width: Option<u32>,
     /// In pixels.
     pub height: Option<u32>,
+    /// Frames per second, as the source says.
     pub fps: Option<f64>,
     /// The hardware decoder in use, or `no`.
     pub hwdec: Option<String>,

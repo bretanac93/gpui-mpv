@@ -35,6 +35,7 @@ pub struct VideoView {
 }
 
 impl VideoView {
+    /// Shows the video of this player, which has to be in the same window.
     pub fn new(player: &Entity<Player>) -> Self {
         Self {
             player: player.clone(),

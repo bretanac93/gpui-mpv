@@ -29,6 +29,72 @@
 //! }
 //! ```
 //!
+//! # libmpv
+//!
+//! Needs mpv 0.42 or later as a shared library. It is loaded when the first
+//! player opens, so it isn't needed to build. If the system's own isn't found,
+//! set `GPUI_MPV_LIBMPV` to the full path of one. On Windows, `libmpv-2.dll` can
+//! sit next to the program.
+//!
+//! # How to
+//!
+//! Resume a video from a server that wants a token:
+//!
+//! ```no_run
+//! # use gpui_mpv::{Player, Source};
+//! # fn example(player: &Player, url: &str, token: &str) -> gpui_mpv::Result<()> {
+//! let source = Source::new(url)
+//!     .start(754.)
+//!     .header("Authorization", format!("Bearer {token}"));
+//! player.load(source)?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Load the next video at the end of one:
+//!
+//! ```no_run
+//! # use gpui_mpv::{Player, PlayerEvent, gpui::*};
+//! # fn example(player: &Entity<Player>, cx: &mut App) {
+//! cx.subscribe(player, |player, event, cx| match event {
+//!     PlayerEvent::Ended => {
+//!         player.read(cx).load("next.mkv").ok();
+//!     }
+//!     PlayerEvent::Failed(error) => eprintln!("can't play it: {error}"),
+//!     _ => {}
+//! })
+//! .detach();
+//! # }
+//! ```
+//!
+//! Fill a subtitle menu, and act on a choice:
+//!
+//! ```no_run
+//! # use gpui_mpv::{Player, TrackKind};
+//! # fn example(player: &Player) {
+//! for track in player.state().tracks_of(TrackKind::Subtitle) {
+//!     println!("{track}{}", if track.selected { " ✓" } else { "" });
+//! }
+//! if let Some(track) = player.state().tracks_of(TrackKind::Subtitle).next() {
+//!     player.select_track(track);
+//! }
+//! player.deselect_track(TrackKind::Subtitle);
+//! # }
+//! ```
+//!
+//! Change mpv's options during playback, with [`settings`]:
+//!
+//! ```no_run
+//! # use gpui_mpv::{Player, settings::*};
+//! # fn example(player: &Player) {
+//! player.adjust(SUBTITLE_DELAY, 0.1);
+//! player.set(SUBTITLE_SCALE, 1.5);
+//! player.toggle(SUBTITLE_VISIBLE);
+//! # }
+//! ```
+//!
+//! For everything else that mpv can do there is [`Player::command`].
+//!
 //! # What the app has to do
 //!
 //! - Paint no background behind the view, not even the window's. On Linux it
@@ -40,8 +106,12 @@
 //! - Set `inactive_frame_interval: None` in the window's options, for controls
 //!   that stay smooth while the window is unfocused.
 
+#![warn(missing_docs)]
+
+/// The gpui that this library uses, which is gpui-fast on Windows.
 #[cfg(target_os = "windows")]
 pub extern crate gpui_fast as gpui;
+/// The gpui that this library uses, which is gpui-fast on Windows.
 #[cfg(not(target_os = "windows"))]
 pub use ::gpui;
 

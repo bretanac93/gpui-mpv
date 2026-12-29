@@ -48,6 +48,7 @@ pub struct Property<T> {
 }
 
 impl<T: Value> Setting<T> {
+    /// Declares a setting by its name in mpv's manual.
     pub const fn new(name: &'static str) -> Self {
         Self {
             name: Cow::Borrowed(name),
@@ -55,6 +56,7 @@ impl<T: Value> Setting<T> {
         }
     }
 
+    /// Its name in mpv.
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -65,6 +67,7 @@ impl<T: Value> Setting<T> {
 }
 
 impl<T: Value> Property<T> {
+    /// Declares a property by its name in [mpv's manual](https://mpv.io/manual/stable/#property-list).
     pub const fn new(name: &'static str) -> Self {
         Self {
             name: Cow::Borrowed(name),
@@ -80,6 +83,7 @@ impl<T: Value> Property<T> {
         }
     }
 
+    /// Its name in mpv.
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -96,7 +100,9 @@ impl<T> From<Setting<T>> for Property<T> {
 
 /// A type that mpv's text can be turned into, and back.
 pub trait Value: Sized {
+    /// The text that mpv takes for this value.
     fn to_mpv(&self) -> String;
+    /// The value for a text of mpv's. `None` if it isn't one of this type.
     fn from_mpv(text: &str) -> Option<Self>;
 }
 
@@ -169,18 +175,24 @@ choices! {
     HardwareDecoding {
         /// Where the hardware can, and in software otherwise.
         On = HARDWARE_DECODERS,
+        /// Always in software.
         Off = "no",
     }
+
     /// See [`DEINTERLACE`].
     Deinterlace {
+        /// Never.
         Off = "no",
+        /// For every frame.
         On = "yes",
         /// Only for frames that are marked as interlaced.
         Auto = "auto",
     }
     /// See [`REPEAT`].
     Repeat {
+        /// Stops at the end.
         Off = "no",
+        /// Starts again at the end, without a [`PlayerEvent::Ended`](crate::PlayerEvent::Ended).
         Forever = "inf",
     }
     /// See [`AUDIO_CHANNELS`].
@@ -189,6 +201,7 @@ choices! {
         Auto = "auto",
         /// Only layouts that are sure to work, which can mean stereo.
         AutoSafe = "auto-safe",
+        /// Two channels, with the others mixed in.
         Stereo = "stereo",
     }
     /// See [`SUBTITLE_STYLE`].
@@ -220,6 +233,7 @@ impl Value for bool {
 
 /// In seconds. More makes the sound later. Back to 0 for each new source.
 pub const AUDIO_DELAY: Setting<f64> = Setting::new("audio-delay");
+/// Which speakers to use.
 pub const AUDIO_CHANNELS: Setting<AudioChannels> = Setting::new("audio-channels");
 /// What the system's volume mixer calls the app. For [`PlayerOptions`](crate::PlayerOptions).
 pub const MIXER_NAME: Setting<String> = Setting::new("audio-client-name");
@@ -230,11 +244,14 @@ pub const SUBTITLE_DELAY: Setting<f64> = Setting::new("sub-delay");
 pub const SUBTITLE_SCALE: Setting<f64> = Setting::new("sub-scale");
 /// In percent of the height, from 0 at the top to 150. 100 is the normal place.
 pub const SUBTITLE_POSITION: Setting<f64> = Setting::new("sub-pos");
+/// Whether subtitles show. The track stays selected.
 pub const SUBTITLE_VISIBLE: Setting<bool> = Setting::new("sub-visibility");
 /// How much of a styled (ASS) subtitle's own look to keep.
 pub const SUBTITLE_STYLE: Setting<SubtitleStyle> = Setting::new("sub-ass-override");
 
+/// Whether the graphics hardware decodes the video. On by default.
 pub const HWDEC: Setting<HardwareDecoding> = Setting::new("hwdec");
+/// Removes the comb pattern of old interlaced video.
 pub const DEINTERLACE: Setting<Deinterlace> = Setting::new("deinterlace");
 /// How much of the black bars to crop away, from 0 to 1.
 pub const CROP_BARS: Setting<f64> = Setting::new("panscan");
@@ -243,9 +260,11 @@ pub const BRIGHTNESS: Setting<f64> = Setting::new("brightness");
 /// From -100 to 100.
 pub const CONTRAST: Setting<f64> = Setting::new("contrast");
 
+/// What to do at the end of the source.
 pub const REPEAT: Setting<Repeat> = Setting::new("loop-file");
 /// The current chapter, counted from 0. Setting it jumps there.
 pub const CHAPTER: Setting<i64> = Setting::new("chapter");
+/// How many chapters the source has.
 pub const CHAPTER_COUNT: Property<i64> = Property::new("chapters");
 /// The source's own title, or its file name if it has none.
 pub const MEDIA_TITLE: Property<String> = Property::new("media-title");

@@ -10,9 +10,16 @@ pub enum Error {
          or set GPUI_MPV_LIBMPV to the library's path.",
         .tried.join(", ")
     )]
-    LibmpvNotFound { tried: Vec<String> },
+    LibmpvNotFound {
+        /// The names and paths that were tried.
+        tried: Vec<String>,
+    },
+    /// libmpv is there, but its version doesn't fit.
     #[error("libmpv is too old: {found}. mpv 0.42 or a later one with the same API is needed.")]
-    LibmpvUnsupported { found: String },
+    LibmpvUnsupported {
+        /// Its version.
+        found: String,
+    },
     /// The window can't hold a native surface, as with X11.
     #[error("the window can't show video: {0}")]
     UnsupportedWindow(&'static str),
@@ -28,6 +35,7 @@ pub enum Error {
     Other(anyhow::Error),
 }
 
+/// A result with this library's [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Finds the error again that went through a function returning `anyhow`'s.

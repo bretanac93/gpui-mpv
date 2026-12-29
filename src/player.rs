@@ -38,11 +38,12 @@ pub struct PlayerOptions {
 }
 
 impl PlayerOptions {
+    /// No settings, so the player has its default ones.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// mpv refusing one is an error of [`Player::open_with`].
+    /// Adds a setting. mpv refusing one is an error of [`Player::open_with`].
     pub fn with<T: Value>(mut self, setting: Setting<T>, value: impl Into<T>) -> Self {
         self.settings.push(setting.assign(value));
         self
@@ -188,18 +189,24 @@ impl Player {
         self.link.add_subtitle(source).map_err(Error::from)
     }
 
+    /// What playback is doing now. A view that reads this while rendering is
+    /// rendered again when it changes.
     pub fn state(&self) -> &PlaybackState {
         &self.state
     }
 
+    /// Plays on after a pause. A new source plays by itself, unless the player is
+    /// paused.
     pub fn play(&self) {
         self.link.set("pause", "no");
     }
 
+    /// Pauses, and lets the display turn off. The frame stays visible.
     pub fn pause(&self) {
         self.link.set("pause", "yes");
     }
 
+    /// Pauses, or plays on.
     pub fn toggle_pause(&self) {
         self.command(&["cycle", "pause"]).ok();
     }
@@ -226,6 +233,7 @@ impl Player {
         self.link.set("volume", &volume.to_string());
     }
 
+    /// Turns the sound off or on, and keeps the volume.
     pub fn set_muted(&self, muted: bool) {
         self.link.set("mute", if muted { "yes" } else { "no" });
     }
