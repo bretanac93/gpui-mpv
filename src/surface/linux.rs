@@ -76,6 +76,12 @@ struct Geometry {
     buffer: (i32, i32),
 }
 
+impl Default for Geometry {
+    fn default() -> Self {
+        Self::HIDDEN
+    }
+}
+
 impl Geometry {
     /// Rounds outward, so that no gap can open at the edges.
     fn new(bounds: Bounds<Pixels>, scale: f32) -> Self {
@@ -114,7 +120,7 @@ impl Geometry {
 struct Requests {
     frame: bool,
     stop: bool,
-    geometry: Option<Geometry>,
+    geometry: Geometry,
 }
 
 #[derive(Default)]
@@ -533,19 +539,18 @@ struct Placement {
 impl Placed for Placement {
     fn place(&self, bounds: Bounds<Pixels>, window: &Window) {
         let geometry = Geometry::new(bounds, window.scale_factor());
-        if self.shared.requests.lock().unwrap().geometry == Some(geometry) {
+        if self.shared.requests.lock().unwrap().geometry == geometry {
             return;
         }
         // Takes effect with gpui's next commit, which ends this frame.
         let (x, y) = geometry.position;
         self.subsurface.set_position(x, y);
-        self.shared
-            .request(|requests| requests.geometry = Some(geometry));
+        self.shared.request(|requests| requests.geometry = geometry);
     }
 
     fn hide(&self) {
         self.shared
-            .request(|requests| requests.geometry = Some(Geometry::HIDDEN));
+            .request(|requests| requests.geometry = Geometry::HIDDEN);
     }
 }
 
@@ -612,11 +617,15 @@ impl Surface {
             inhibitor: None,
         });
 
+        // A guess until the first layout.
+        let area = Bounds::new(Default::default(), window.viewport_size());
+        let (width, height) = Geometry::new(area, window.scale_factor()).buffer;
+        let size = (width.max(1), height.max(1));
         let (finish, finished) = mpsc::channel();
         thread::Builder::new().name("mpv-render".into()).spawn({
             let shared = shared.clone();
             move || {
-                if let Err(error) = render(&link, &display, video, &shared) {
+                if let Err(error) = render(&link, &display, video, &shared, size) {
                     link.surface_failed(&error);
                 }
                 finish.send(()).ok();
@@ -679,13 +688,22 @@ fn render(
     display: &DisplayPointer,
     mut video: Video,
     shared: &Arc<Shared>,
+    size: (i32, i32),
 ) -> Result<()> {
     let mut events = Events(shared.clone());
     let handle = video.queue.handle();
 
-    // EGL starts at the right size, so it has to wait for gpui's first layout.
-    let mut renderer: Option<Renderer> = None;
-    let mut current: Option<Geometry> = None;
+    // Before the first layout, as an app can wait for a source to load before it
+    // shows the view.
+    // SAFETY: gpui's display outlives this thread, and `video`, which owns the
+    // surface, outlives `renderer`.
+    let gl = unsafe { Gl::new(display.0, &video.surface, size) }?;
+    let mpv = MpvContext::new(link.core(), &gl, display.0, shared.clone())?;
+    let renderer = Renderer { mpv, gl };
+    let Renderer { mpv, gl } = &renderer;
+    link.surface_ready();
+
+    let mut current = Geometry::HIDDEN;
     loop {
         let (frame, geometry) = {
             let requests = shared.requests.lock().unwrap();
@@ -698,41 +716,22 @@ fn render(
             }
             (std::mem::take(&mut requests.frame), requests.geometry)
         };
-        let Some(geometry) = geometry else { continue };
         let hidden = geometry.is_hidden();
-        if hidden && current.is_some_and(|current| !current.is_hidden()) {
+        if hidden && !current.is_hidden() {
             // Cut short when the video is shown again, or has to stop.
             let requests = shared.requests.lock().unwrap();
             let (mut requests, _) = shared
                 .requested
                 .wait_timeout_while(requests, HIDE_DELAY, |requests| {
-                    !requests.stop && requests.geometry == Some(geometry)
+                    !requests.stop && requests.geometry == geometry
                 })
                 .unwrap();
-            if requests.geometry != Some(geometry) {
+            if requests.geometry != geometry {
                 requests.frame |= frame;
                 continue;
             }
         }
-        let resized = current.replace(geometry) != Some(geometry);
-
-        if renderer.is_none() {
-            // SAFETY: gpui's display outlives this thread, and `video`, which
-            // owns the surface, outlives `renderer`.
-            let gl = unsafe {
-                Gl::new(
-                    display.0,
-                    &video.surface,
-                    (geometry.buffer.0.max(1), geometry.buffer.1.max(1)),
-                )
-            }?;
-            let mpv = MpvContext::new(link.core(), &gl, display.0, shared.clone())?;
-            renderer = Some(Renderer { mpv, gl });
-            link.surface_ready();
-        }
-        let Some(Renderer { mpv, gl }) = &renderer else {
-            continue;
-        };
+        let resized = std::mem::replace(&mut current, geometry) != geometry;
 
         if resized && hidden {
             shared.showing.store(false, Ordering::Relaxed);
