@@ -1,4 +1,11 @@
 //! A small player: a window, controls and keys. The same on every OS.
+//!
+//! `cargo run --release --example player -- film.mkv`, or `-` to read the source
+//! from standard input, which keeps a private URL out of the process list.
+//!
+//! - `space`: play or pause. `left`, `right`: seek 10 seconds
+//! - `s`, `a`: next subtitle, next audio track. `z`, `x`: subtitles earlier, later
+//! - `f`: fullscreen. `i`: statistics. `q`: quit
 
 #[cfg(target_os = "windows")]
 extern crate gpui_fast as gpui;

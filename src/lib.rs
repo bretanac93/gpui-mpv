@@ -34,7 +34,11 @@
 //! Needs mpv 0.42 or later as a shared library. It is loaded when the first
 //! player opens, so it isn't needed to build. If the system's own isn't found,
 //! set `GPUI_MPV_LIBMPV` to the full path of one. On Windows, `libmpv-2.dll` can
-//! sit next to the program.
+//! sit next to the program. Homebrew's is found on macOS.
+//!
+//! mpv's own configuration, scripts and yt-dlp support are switched off. Its log
+//! goes to the [`log`](https://docs.rs/log) crate under the target `mpv`,
+//! without lines that contain a source's address or headers.
 //!
 //! # How to
 //!
@@ -98,13 +102,40 @@
 //! # What the app has to do
 //!
 //! - Paint no background behind the view, not even the window's. On Linux it
-//!   would hide the video. GPUI Kit's `Root` paints one, so there give it a
-//!   transparent one: `Root::new(view, window, cx).bg(transparent_black())`.
+//!   would hide the video, and the desktop shows wherever nothing is painted.
 //! - On Windows, use gpui-fast in place of gpui. [`gpui`](mod@crate::gpui) is the
 //!   right one on every system. Only deferred content shows above the video
 //!   there. [`VideoView`] does that for its children.
 //! - Set `inactive_frame_interval: None` in the window's options, for controls
 //!   that stay smooth while the window is unfocused.
+//!
+//! # With GPUI Kit
+//!
+//! [GPUI Kit](https://github.com/longbridge/gpui-kit) 1.2 uses the same gpui. It
+//! needs its `gpui-fast` feature on Windows, and only there:
+//!
+//! ```toml
+//! [target.'cfg(not(target_os = "windows"))'.dependencies]
+//! gpui-kit = "1.2"
+//!
+//! [target.'cfg(target_os = "windows")'.dependencies]
+//! gpui-kit = { version = "1.2", default-features = false, features = ["gpui-fast", "component", "assets"] }
+//! ```
+//!
+//! Its `Root` paints a background over the whole window. Open the window with
+//! `cx.open_window` instead of `gpui_kit::open_window`, and give `Root` a
+//! transparent one: `Root::new(view, window, cx).bg(transparent_black())`.
+//!
+//! On Windows its sheets open behind the video. Leave the [`VideoView`] out while
+//! a sheet that overlaps it is open. Dialogs are fine.
+//!
+//! # Known limits
+//!
+//! - Linux needs Wayland. X11 is not supported.
+//! - On Windows, a scrolling parent doesn't crop the video, and some test runs
+//!   lost frames while the PC was in use.
+//! - On macOS, new frames stop for about a third of a second when the window
+//!   enters or leaves fullscreen.
 
 #![warn(missing_docs)]
 
