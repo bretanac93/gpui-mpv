@@ -13,27 +13,26 @@
 #[cfg(any(test, not(target_os = "macos")))]
 mod placement;
 
-// Tests have no real window, so they get a stand-in. The real one still has to
-// compile.
+// Tests use a mock surface. The native one is still compiled.
 #[cfg(test)]
 mod fake;
 #[cfg(test)]
 pub use fake::Surface;
 
 #[cfg(target_os = "macos")]
-#[cfg_attr(test, allow(dead_code))]
+#[cfg_attr(test, expect(dead_code, reason = "tests use the mock surface"))]
 mod macos;
 #[cfg(all(target_os = "macos", not(test)))]
 pub use macos::Surface;
 
 #[cfg(target_os = "linux")]
-#[cfg_attr(test, allow(dead_code))]
+#[cfg_attr(test, expect(dead_code, reason = "tests use the mock surface"))]
 mod linux;
 #[cfg(all(target_os = "linux", not(test)))]
 pub use linux::Surface;
 
 #[cfg(target_os = "windows")]
-#[cfg_attr(test, allow(dead_code))]
+#[cfg_attr(test, expect(dead_code, reason = "tests use the mock surface"))]
 mod windows;
 #[cfg(all(target_os = "windows", not(test)))]
 pub use windows::Surface;

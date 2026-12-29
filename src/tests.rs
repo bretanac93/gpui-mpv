@@ -1,7 +1,6 @@
-//! A player and its view in a window of gpui's own test platform, with the real
-//! mpv and a stand-in for the surface.
+//! Player integration tests using gpui's test platform, libmpv and a mock surface.
 //!
-//! They need libmpv and the files that `scripts/make-test-media.sh` makes.
+//! Generate the required media with `scripts/make-test-media.sh`.
 
 use crate::{
     Error, PlaybackError, PlaybackState, Player, PlayerEvent, PlayerOptions, Source, TrackKind,
@@ -265,13 +264,13 @@ fn failures_have_a_type(cx: &mut TestAppContext) {
     cx.update(|window, cx| {
         let options = silent().with(SUBTITLE_SCALE, -5.);
         assert!(Player::open_with(options, window, cx).is_err());
-        // The variable would win.
+        // The variable overrides the configured path.
         if std::env::var_os("GPUI_MPV_LIBMPV").is_some() {
             return;
         }
         let options = silent().libmpv("/nowhere/libmpv");
         let Err(Error::LibmpvNotFound { tried }) = Player::open_with(options, window, cx) else {
-            panic!("another libmpv was used than the one asked for");
+            panic!("expected the configured libmpv path to be used");
         };
         assert_eq!(tried, ["/nowhere/libmpv"]);
     });
@@ -325,10 +324,11 @@ fn a_player_ends_with_its_window_or_when_dropped(cx: &mut TestAppContext) {
     cx.update(|window, _| window.remove_window());
     cx.cx.run_until_parked();
     assert!(first.is_shut_down.get(), "still running without a window");
-    // Someone may still hold it.
+    // A player handle can outlive its window.
     player.read_with(&cx.cx, |player, _| {
         player.play();
         assert!(matches!(player.load(TRACKS), Err(Error::Closed)));
+        assert!(player.state().error.is_none());
         assert_eq!(player.presentation_stats().drawn, 0);
     });
 }
@@ -352,4 +352,62 @@ fn paths_do_not_have_to_be_text(cx: &mut TestAppContext) {
     }));
     std::fs::remove_file(&path).unwrap();
     result.unwrap();
+}
+
+#[gpui::test]
+#[ignore = "needs libmpv and scripts/make-test-media.sh"]
+fn events_of_a_replaced_source_are_not_delivered(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let player = view.read_with(cx, |view, _| view.player.clone());
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let _subscription = cx.update(|_, cx| {
+        let events = events.clone();
+        cx.subscribe(&player, move |_, event: &PlayerEvent, _| {
+            events.borrow_mut().push(event.clone());
+        })
+    });
+    let id = player.read_with(cx, |player, _| {
+        player.load("media/does-not-exist.mkv").unwrap();
+        // mpv tells that it failed, but the app doesn't get to run.
+        thread::sleep(Duration::from_millis(500));
+        player.load(TRACKS).unwrap()
+    });
+    wait_until(cx, "an event", |_| !events.borrow().is_empty());
+    assert_eq!(*events.borrow(), [PlayerEvent::Loaded { id }]);
+
+    // The same when a subscriber replaces it, with more events on their way.
+    events.borrow_mut().clear();
+    let _loads_another = cx.update(|_, cx| {
+        let mut is_first = true;
+        cx.subscribe(&player, move |player, event: &PlayerEvent, cx| {
+            if matches!(event, PlayerEvent::CommandFailed { .. }) && is_first {
+                is_first = false;
+                player.read(cx).load(TRACKS).unwrap();
+            }
+        })
+    });
+    let id = player.read_with(cx, |player, _| {
+        player.command(&["no-such-command"]).unwrap();
+        let id = player.load("media/does-not-exist.mkv").unwrap();
+        thread::sleep(Duration::from_millis(500));
+        id
+    });
+    wait_until(cx, "the other one", |_| events.borrow().len() == 2);
+    let events = events.borrow();
+    assert!(matches!(events[0], PlayerEvent::CommandFailed { .. }));
+    assert!(matches!(events[1], PlayerEvent::Loaded { id: other } if other != id));
+}
+
+#[gpui::test]
+#[ignore = "needs libmpv"]
+fn a_crashed_player_refuses(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let player = view.read_with(cx, |view, _| view.player.clone());
+    player.read_with(cx, |player, _| player.command(&["quit"]).unwrap());
+    wait_for(&player, cx, "the error", |s| s.error.is_some());
+    player.read_with(cx, |player, _| {
+        assert!(matches!(player.load(TRACKS), Err(Error::Crashed(_))));
+        assert!(matches!(player.add_subtitle("x"), Err(Error::Crashed(_))));
+        assert!(matches!(player.command(&["stop"]), Err(Error::Crashed(_))));
+    });
 }

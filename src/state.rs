@@ -3,41 +3,46 @@
 use crate::{PlaybackError, SourceId};
 use std::{collections::BTreeMap, fmt};
 
-/// What mpv last said about playback.
+/// A snapshot of the playback state.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct PlaybackState {
-    /// The source that all of this is about. `None` before the first one, and
-    /// after [`Player::stop`](crate::Player::stop).
+    /// The current source. `None` before the first load and after
+    /// [`Player::stop`](crate::Player::stop).
     ///
-    /// For a moment after [`Player::load`](crate::Player::load) this is still the
-    /// one before.
+    /// Immediately after [`Player::load`](crate::Player::load), this may still
+    /// identify the previous source.
     pub source: Option<SourceId>,
-    /// In seconds. After an error, the last position that was known.
+    /// The playback position in seconds. After an error, the last known
+    /// position.
     pub position: Option<f64>,
-    /// In seconds. `None` for a live stream, or before the source has loaded.
+    /// The duration in seconds. `None` for live streams and before the source
+    /// has loaded.
     pub duration: Option<f64>,
-    /// In seconds, how far the source has been read ahead without a gap.
+    /// The position in seconds up to which the source is buffered.
     pub buffered_to: Option<f64>,
-    /// The player is paused. This stays so when another source loads.
+    /// Whether playback is paused. Loading another source does not change this.
     pub paused: bool,
-    /// A source is on its way, and its duration and tracks are not known yet.
+    /// Whether a source or playlist entry is loading. Its tracks are not
+    /// available yet.
     pub loading: bool,
-    /// Playback has stopped to wait for the network.
+    /// Whether playback is waiting for more data.
     pub buffering: bool,
-    /// Playback has reached the end. The last frame stays visible.
+    /// Whether playback has reached the end of the source or the final playlist
+    /// entry. The last frame remains visible unless mpv's `keep-open` option is
+    /// disabled.
     pub ended: bool,
-    /// 100 leaves the source's volume as it is.
+    /// The volume in percent. 100 is the source's original volume.
     pub volume_percent: f64,
-    /// The sound is off, whatever the volume.
+    /// Whether the audio is muted.
     pub muted: bool,
-    /// 1 is the normal speed.
+    /// The playback speed. 1 is the normal speed.
     pub speed: f64,
-    /// All tracks of the source. Empty until it has loaded.
+    /// The tracks of the source. Empty until it has loaded.
     pub tracks: Vec<Track>,
-    /// Why playback failed.
+    /// The error that stopped playback.
     pub error: Option<PlaybackError>,
-    /// Details for a stats overlay or a bug report.
+    /// Technical details, for example for a statistics overlay.
     pub diagnostics: Diagnostics,
     pub(crate) watched: Watched,
     /// The address of mpv's swapchain.
@@ -81,8 +86,8 @@ impl Default for PlaybackState {
 }
 
 impl PlaybackState {
-    /// The position as a part of the duration, from 0 to 1, for a seek bar.
-    /// `None` when either isn't known.
+    /// The position as a fraction of the duration, from 0 to 1. `None` when
+    /// either is unknown.
     pub fn progress(&self) -> Option<f64> {
         let duration = self.duration.filter(|&duration| duration > 0.)?;
         Some((self.position? / duration).clamp(0., 1.))
@@ -93,34 +98,48 @@ impl PlaybackState {
         self.diagnostics.width.is_some() && !self.paused && !self.ended
     }
 
-    /// The tracks of one kind, such as for a subtitle menu.
+    /// Returns the tracks of the specified kind.
     pub fn tracks_of(&self, kind: TrackKind) -> impl Iterator<Item = &Track> + Clone {
         self.tracks.iter().filter(move |track| track.kind == kind)
     }
 
-    /// The track of a kind that plays, if any.
+    /// Returns the selected track of the specified kind, if any.
     pub fn selected_track(&self, kind: TrackKind) -> Option<&Track> {
         self.tracks_of(kind).find(|track| track.selected)
     }
 }
 
 /// A video, audio or subtitle track of the source.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// The title is omitted from `Debug` output, because it can contain a file
+/// name.
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Track {
     /// Unique among the tracks of the same kind.
     pub id: i64,
-    /// What the track holds.
+    /// The kind of track.
     pub kind: TrackKind,
-    /// As the source has it, which is mostly a code such as `eng`.
+    /// The language reported by the source, typically a code such as `eng`.
     pub language: Option<String>,
-    /// The name that the source gives it.
+    /// The title reported by the source.
     pub title: Option<String>,
-    /// It is the one of its kind that plays.
+    /// Whether this track is selected.
     pub selected: bool,
 }
 
-/// Reads like `Commentary (eng)`, for a menu.
+impl fmt::Debug for Track {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Track")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("language", &self.language)
+            .field("selected", &self.selected)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Formats a readable name, such as `Commentary (eng)`.
 impl fmt::Display for Track {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match (&self.title, &self.language) {
@@ -131,21 +150,19 @@ impl fmt::Display for Track {
     }
 }
 
+/// The kind of a [`Track`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-/// What a [`Track`] holds.
 #[non_exhaustive]
 pub enum TrackKind {
-    /// Pictures.
+    /// A video track.
     Video,
-    /// Sound.
+    /// An audio track.
     Audio,
-    /// Text or images over the video.
+    /// A subtitle track.
     Subtitle,
 }
 
-/// Details for a stats overlay or a bug report.
-///
-/// `None` while mpv has no value.
+/// Technical details about the source and mpv. Unavailable values are `None`.
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Diagnostics {
@@ -153,41 +170,42 @@ pub struct Diagnostics {
     pub mpv_version: Option<String>,
     /// The video's codec, such as `hevc`.
     pub codec: Option<String>,
-    /// In pixels.
+    /// The width of the video in pixels.
     pub width: Option<u32>,
-    /// In pixels.
+    /// The height of the video in pixels.
     pub height: Option<u32>,
-    /// Frames per second, as the source says.
+    /// The frame rate reported by the source.
     pub fps: Option<f64>,
     /// The hardware decoder in use, or `no`.
     pub hwdec: Option<String>,
-    /// Frames that mpv dropped after decoding them.
+    /// Frames dropped by mpv after decoding.
     pub vo_drops: u64,
-    /// Frames that mpv never decoded.
+    /// Frames dropped by the decoder.
     pub decoder_drops: u64,
-    /// Seconds that the video is ahead of the audio (negative) or behind it.
+    /// The audio/video offset in seconds. Negative when the video is ahead.
     pub av_offset: Option<f64>,
 }
 
-/// How frames reached the screen. mpv counts only the frames that it drops itself.
+/// Frame presentation statistics.
 ///
-/// All zero on Windows, where mpv presents by itself.
+/// Not available on Windows, where all values are zero.
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
 pub struct PresentationStats {
     /// New frames drawn.
     pub drawn: u64,
-    /// New frames that the system never asked us to draw.
+    /// New frames skipped because the system did not request a redraw.
     pub skipped: u64,
-    /// The longest time between two new frames. Pauses and seeks count too.
+    /// The longest time between two new frames, including pauses and seeks.
     pub longest_gap: std::time::Duration,
-    /// The new frame that ended the longest gap, counted from 1.
+    /// The number of the frame that ended the longest gap, counted from 1.
     pub longest_gap_frame: u64,
-    /// The longest that drawing and presenting one frame took.
+    /// The longest time spent drawing and presenting a single frame.
     pub slowest_frame: std::time::Duration,
-    /// New frames that the compositor says it showed. Zero where it can't say.
+    /// New frames confirmed as displayed by the compositor. Zero when
+    /// presentation feedback is unavailable.
     pub shown: u64,
-    /// New frames that the compositor says it never showed.
+    /// New frames discarded by the compositor.
     pub discarded: u64,
     /// The longest time on screen between two new frames.
     pub longest_shown_gap: std::time::Duration,

@@ -11,6 +11,7 @@ use crate::{
     mpv::{
         engine::{Core, Link},
         ffi::{self, OpenGlFbo, OpenGlInitParams, RenderContext, RenderParam},
+        lock,
     },
 };
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -24,7 +25,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver},
+        mpsc::{self, Receiver, RecvTimeoutError},
     },
     thread,
     time::{Duration, Instant},
@@ -61,8 +62,6 @@ const HIDDEN_BELOW: i32 = 3;
 
 /// How long a hidden video stays on screen. It has to outlast the gpui frame
 /// that no longer has a hole for it, or the desktop would show for a moment.
-// ponytail: a guess at the longest that a frame takes; a frame callback on
-// gpui's surface would be exact.
 const HIDE_DELAY: Duration = Duration::from_millis(100);
 
 /// Where the video goes.
@@ -142,7 +141,7 @@ struct Shared {
 
 impl Shared {
     fn request(&self, change: impl FnOnce(&mut Requests)) {
-        change(&mut self.requests.lock().unwrap());
+        change(&mut lock(&self.requests));
         self.requested.notify_one();
     }
 }
@@ -192,7 +191,7 @@ impl Dispatch<WpPresentationFeedback, bool> for Events {
         if !is_new {
             return;
         }
-        let mut timing = events.0.timing.lock().unwrap();
+        let mut timing = lock(&events.0.timing);
         match event {
             wp_presentation_feedback::Event::Presented {
                 tv_sec_hi,
@@ -301,12 +300,18 @@ impl Drop for Video {
     }
 }
 
-/// An OpenGL context that draws into the video surface.
-struct Gl {
+/// An OpenGL context, and the surface that it draws into once there is one.
+struct GlContext {
     egl: Egl,
     display: egl::Display,
     context: egl::Context,
-    surface: egl::Surface,
+    surface: Option<egl::Surface>,
+}
+
+/// An OpenGL context that draws into the video surface. The fields drop in
+/// order: EGL's surface has to go before the window that it is for.
+struct Gl {
+    context: GlContext,
     window: WlEglSurface,
 }
 
@@ -360,10 +365,16 @@ impl Gl {
             3,
             egl::NONE,
         ];
-        let context = egl.create_context(display, config, None, &version)?;
+        let mut context = GlContext {
+            context: egl.create_context(display, config, None, &version)?,
+            egl,
+            display,
+            surface: None,
+        };
+        let egl = &context.egl;
         let window = WlEglSurface::new(surface.id(), size.0, size.1)?;
         // SAFETY: `window` is a live `wl_egl_window`, which is what the
-        // Wayland platform expects. `Drop` destroys the EGL surface first.
+        // Wayland platform expects. The EGL surface is destroyed first.
         let surface = unsafe {
             egl.create_platform_window_surface(
                 display,
@@ -372,26 +383,37 @@ impl Gl {
                 &[egl::ATTRIB_NONE],
             )
         }?;
-        egl.make_current(display, Some(surface), Some(surface), Some(context))?;
+        context.surface = Some(surface);
+        // From here on, as only this drops the two in the right order.
+        let gl = Self { context, window };
+        let GlContext { egl, context, .. } = &gl.context;
+        egl.make_current(display, Some(surface), Some(surface), Some(*context))?;
         // mpv paces the frames. Waiting for the compositor as well would stall
         // this thread whenever the window is out of view.
         egl.swap_interval(display, 0)?;
-        Ok(Self {
+        Ok(gl)
+    }
+
+    fn swap_buffers(&self) -> Result<()> {
+        let GlContext {
             egl,
             display,
-            context,
             surface,
-            window,
-        })
+            ..
+        } = &self.context;
+        let surface = surface.context("the video has no EGL surface")?;
+        Ok(egl.swap_buffers(*display, surface)?)
     }
 }
 
-impl Drop for Gl {
+impl Drop for GlContext {
     fn drop(&mut self) {
-        // Nothing useful can be done about an error here. The display is not
-        // terminated, as EGL shares it with every other user of `wl_display`.
+        // Errors are ignored during cleanup. The display is not terminated,
+        // because EGL shares it with every other user of `wl_display`.
         self.egl.make_current(self.display, None, None, None).ok();
-        self.egl.destroy_surface(self.display, self.surface).ok();
+        if let Some(surface) = self.surface {
+            self.egl.destroy_surface(self.display, surface).ok();
+        }
         self.egl.destroy_context(self.display, self.context).ok();
         self.egl.release_thread().ok();
     }
@@ -432,7 +454,7 @@ impl MpvContext {
     fn new(core: Arc<Core>, gl: &Gl, wl_display: *mut c_void, shared: Arc<Shared>) -> Result<Self> {
         let mut init = OpenGlInitParams {
             get_proc_address,
-            get_proc_address_ctx: ptr::from_ref(&gl.egl).cast_mut().cast(),
+            get_proc_address_ctx: ptr::from_ref(&gl.context.egl).cast_mut().cast(),
         };
         let mut params = [
             RenderParam {
@@ -527,7 +549,7 @@ impl Drop for MpvContext {
 struct DisplayPointer(*mut c_void);
 
 // SAFETY: libwayland's display is made for use from several threads, and gpui
-// disconnects it only after `Surface::shut_down`.
+// disconnects it only after `Surface::shut_down`, which waits for the thread.
 unsafe impl Send for DisplayPointer {}
 
 /// The surface as gpui's elements see it.
@@ -539,7 +561,7 @@ struct Placement {
 impl Placed for Placement {
     fn place(&self, bounds: Bounds<Pixels>, window: &Window) {
         let geometry = Geometry::new(bounds, window.scale_factor());
-        if self.shared.requests.lock().unwrap().geometry == geometry {
+        if lock(&self.shared.requests).geometry == geometry {
             return;
         }
         // Takes effect with gpui's next commit, which ends this frame.
@@ -617,7 +639,7 @@ impl Surface {
             inhibitor: None,
         });
 
-        // A guess until the first layout.
+        // The window's size, until the first layout.
         let area = Bounds::new(Default::default(), window.viewport_size());
         let (width, height) = Geometry::new(area, window.scale_factor()).buffer;
         let size = (width.max(1), height.max(1));
@@ -659,12 +681,12 @@ impl Surface {
     }
 
     pub fn stats(&self) -> PresentationStats {
-        self.shared.timing.lock().unwrap().stats
+        lock(&self.shared.timing).stats
     }
 
     /// Starts the longest gaps and the slowest frame over.
     pub fn reset_timing(&self) {
-        let mut timing = self.shared.timing.lock().unwrap();
+        let mut timing = lock(&self.shared.timing);
         timing.stats.longest_gap = Duration::ZERO;
         timing.stats.longest_gap_frame = 0;
         timing.stats.longest_shown_gap = Duration::ZERO;
@@ -673,12 +695,18 @@ impl Surface {
         timing.last_shown = None;
     }
 
-    /// Reports whether the render thread finished within `timeout`.
-    pub fn shut_down(mut self, timeout: Duration) -> bool {
+    /// Waits for the render thread, however long it takes: it uses gpui's
+    /// display, which can be gone once this returns.
+    pub fn shut_down(mut self, timeout: Duration) -> Result<(), Receiver<()>> {
         // Before the window goes, which it belongs to.
         self.keep_awake(false);
         self.shared.request(|requests| requests.stop = true);
-        self.finished.recv_timeout(timeout).is_ok()
+        if let Err(RecvTimeoutError::Timeout) = self.finished.recv_timeout(timeout) {
+            log::error!("still waiting for the graphics driver to finish a frame");
+            // An error means that the thread is gone too.
+            self.finished.recv().ok();
+        }
+        Ok(())
     }
 }
 
@@ -706,11 +734,11 @@ fn render(
     let mut current = Geometry::HIDDEN;
     loop {
         let (frame, geometry) = {
-            let requests = shared.requests.lock().unwrap();
+            let requests = lock(&shared.requests);
             let mut requests = shared
                 .requested
                 .wait_while(requests, |r| !r.stop && !r.frame && r.geometry == current)
-                .unwrap();
+                .expect("no thread panics while it holds the lock");
             if requests.stop {
                 break;
             }
@@ -719,13 +747,13 @@ fn render(
         let hidden = geometry.is_hidden();
         if hidden && !current.is_hidden() {
             // Cut short when the video is shown again, or has to stop.
-            let requests = shared.requests.lock().unwrap();
+            let requests = lock(&shared.requests);
             let (mut requests, _) = shared
                 .requested
                 .wait_timeout_while(requests, HIDE_DELAY, |requests| {
                     !requests.stop && requests.geometry == geometry
                 })
-                .unwrap();
+                .expect("no thread panics while it holds the lock");
             if requests.geometry != geometry {
                 requests.frame |= frame;
                 continue;
@@ -751,7 +779,7 @@ fn render(
             if is_new {
                 mpv.skip();
                 mpv.report_swap();
-                shared.timing.lock().unwrap().stats.skipped += 1;
+                lock(&shared.timing).stats.skipped += 1;
             }
             continue;
         }
@@ -762,20 +790,20 @@ fn render(
         mpv.draw(geometry.buffer);
         // Applies to the commit that the swap makes.
         video.presentation.feedback(&video.surface, &handle, is_new);
-        gl.egl.swap_buffers(gl.display, gl.surface)?;
+        gl.swap_buffers()?;
         if !shared.showing.swap(true, Ordering::Relaxed) {
             link.surface_changed();
         }
         if is_new {
             mpv.report_swap();
         }
-        shared.timing.lock().unwrap().drawn(started, is_new);
+        lock(&shared.timing).drawn(started, is_new);
         // gpui's event loop reads the socket for every queue, ours included.
         video.queue.dispatch_pending(&mut events)?;
     }
 
     drop(renderer);
-    log::debug!("{:?}", shared.timing.lock().unwrap().stats);
+    log::debug!("{:?}", lock(&shared.timing).stats);
     Ok(())
 }
 

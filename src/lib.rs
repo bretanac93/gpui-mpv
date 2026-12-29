@@ -2,7 +2,8 @@
 //! libmpv draws on a native surface below gpui's content, and the app puts its
 //! own controls on top.
 //!
-//! [`Player`] is an entity that plays. [`VideoView`] is the element that shows it.
+//! [`Player`] manages playback. [`VideoView`] displays the video and any
+//! controls or overlays you add.
 //!
 //! ```no_run
 //! use gpui_mpv::{Player, VideoView, gpui};
@@ -31,36 +32,38 @@
 //!
 //! # libmpv
 //!
-//! Needs mpv 0.40 or later as a shared library, or 0.42 on Windows. It is loaded
-//! when a player opens, so it isn't needed to build. The first of these is used:
+//! gpui-mpv requires libmpv from mpv 0.40 or later, or 0.42 or later on
+//! Windows. The library is loaded at runtime when a player opens. The search
+//! order is:
 //!
 //! 1. The path in the environment variable `GPUI_MPV_LIBMPV`.
 //! 2. The path given to [`PlayerOptions::libmpv`].
-//! 3. The one that comes with the app: `libmpv-2.dll` next to the program on
-//!    Windows, `libmpv.2.dylib` in `Contents/Frameworks` on macOS, and
-//!    `libmpv.so.2` in `lib` or `../lib` from the program on Linux.
-//! 4. The system's, or Homebrew's.
+//! 3. A bundled copy of libmpv. On Windows, place `libmpv-2.dll` next to the
+//!    executable. On macOS, place `libmpv.2.dylib` in `Contents/Frameworks`. On
+//!    Linux, place `libmpv.so.2` in `lib` or `../lib` relative to the executable.
+//! 4. The system library search path, followed by Homebrew's library
+//!    directories on macOS.
 //!
-//! ## Shipping it with your app
+//! ## Bundling libmpv
 //!
-//! - It needs its own libraries too, such as FFmpeg's. On Linux and macOS they
-//!   have to be found from where you put it, through a relative run path
-//!   (`$ORIGIN` or `@loader_path`). On Linux, depending on the distribution's mpv
-//!   package or a Flatpak is often easier.
-//! - On macOS, sign it and its libraries along with the app. With the hardened
-//!   runtime, macOS otherwise refuses to load them.
-//! - **Its licence becomes your concern.** mpv and FFmpeg are GPL or LGPL,
-//!   depending on how they were built. A GPL build puts the GPL's terms on what
-//!   you ship. mpv's `-Dgpl=false` makes an LGPL one, which also needs an FFmpeg
-//!   without GPL parts.
+//! - Include libmpv's dependencies, including the required FFmpeg libraries. On
+//!   Linux and macOS, configure a relative runtime search path using `$ORIGIN` or
+//!   `@loader_path`. On Linux, you can also use the distribution's mpv package or
+//!   distribute your app as a Flatpak.
+//! - On macOS, sign libmpv and its dependencies along with the app. With the
+//!   hardened runtime, macOS otherwise refuses to load them.
+//! - **Check the licences of the libraries you distribute.** The terms of mpv and
+//!   FFmpeg depend on their build configurations. Review the applicable GPL or
+//!   LGPL requirements before distribution. An LGPL build of mpv requires
+//!   `-Dgpl=false` and an FFmpeg build without GPL components.
 //!
-//! mpv's own configuration, scripts and yt-dlp support are switched off. Its log
-//! goes to the [`log`](https://docs.rs/log) crate under the target `mpv`,
-//! without lines that contain a source's address or headers.
+//! mpv's own configuration, scripts and yt-dlp support are disabled. Its log is
+//! forwarded to the [`log`](https://docs.rs/log) crate under the target `mpv`,
+//! excluding messages that could reveal what is played.
 //!
-//! # How to
+//! # Examples
 //!
-//! Resume a video from a server that wants a token:
+//! Resume playback from a server that requires an authentication token:
 //!
 //! ```no_run
 //! # use gpui_mpv::{Player, Source};
@@ -73,7 +76,7 @@
 //! # }
 //! ```
 //!
-//! Load the next video at the end of one:
+//! Load the next video when playback ends:
 //!
 //! ```no_run
 //! # use gpui_mpv::{Player, PlayerEvent, gpui::*};
@@ -82,14 +85,14 @@
 //!     PlayerEvent::Ended { .. } => {
 //!         player.read(cx).load("next.mkv").ok();
 //!     }
-//!     PlayerEvent::Failed { error, .. } => eprintln!("can't play it: {error}"),
+//!     PlayerEvent::Failed { error, .. } => eprintln!("Playback failed: {error}"),
 //!     _ => {}
 //! })
 //! .detach();
 //! # }
 //! ```
 //!
-//! Fill a subtitle menu, and act on a choice:
+//! Populate a subtitle menu and select a track:
 //!
 //! ```no_run
 //! # use gpui_mpv::{Player, TrackKind};
@@ -115,17 +118,19 @@
 //! # }
 //! ```
 //!
-//! For everything else that mpv can do there is [`Player::command`].
+//! Use [`Player::command`] to run mpv commands that have no dedicated method.
 //!
-//! # What the app has to do
+//! # Window and overlay requirements
 //!
-//! - Paint no background behind the view, not even the window's. On Linux it
-//!   would hide the video, and the desktop shows wherever nothing is painted.
-//! - On Windows, use gpui-fast in place of gpui. [`gpui`](mod@crate::gpui) is the
-//!   right one on every system. Only deferred content shows above the video
-//!   there. [`VideoView`] does that for its children.
-//! - Set `inactive_frame_interval: None` in the window's options, for controls
-//!   that stay smooth while the window is unfocused.
+//! - Leave the background behind the video transparent, including the window
+//!   background. On Linux, an opaque background hides the video. Unpainted areas
+//!   expose the desktop.
+//! - Windows requires gpui-fast. Import [`gpui`](mod@crate::gpui) from this crate
+//!   to use the appropriate implementation on each platform. On Windows, only
+//!   deferred content appears above the video. [`VideoView`] defers its children
+//!   automatically.
+//! - Set `inactive_frame_interval: None` in the window's options to keep controls
+//!   smooth while the window is unfocused.
 //!
 //! # With GPUI Kit
 //!
@@ -144,18 +149,23 @@
 //! `cx.open_window` instead of `gpui_kit::open_window`, and give `Root` a
 //! transparent one: `Root::new(view, window, cx).bg(transparent_black())`.
 //!
-//! On Windows its sheets open behind the video. Leave the [`VideoView`] out while
-//! a sheet that overlaps it is open. Dialogs are fine.
+//! On Windows, GPUI Kit sheets appear behind the video. Omit the [`VideoView`]
+//! while an overlapping sheet is open. Dialogs are unaffected.
 //!
 //! # Known limits
 //!
 //! - Linux needs Wayland. X11 is not supported.
-//! - On Windows, a scrolling parent doesn't crop the video, and some test runs
-//!   lost frames while the PC was in use.
+//! - On Windows, a scrolling parent doesn't crop the video.
 //! - On macOS, new frames stop for about a third of a second when the window
 //!   enters or leaves fullscreen.
 
-#![warn(missing_docs)]
+#![warn(
+    missing_docs,
+    clippy::allow_attributes,
+    clippy::missing_errors_doc,
+    clippy::undocumented_unsafe_blocks
+)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used))]
 
 /// The gpui that this library uses, which is gpui-fast on Windows.
 #[cfg(target_os = "windows")]

@@ -8,10 +8,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-/// Tells the sources that players have loaded apart.
+/// Identifies a specific source load.
 ///
-/// [`Player::load`](crate::Player::load) gives a new one each time, also for the
-/// same address.
+/// Each call to [`Player::load`](crate::Player::load) returns a unique ID, even
+/// when loading the same address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SourceId(u64);
 
@@ -22,7 +22,7 @@ impl SourceId {
     }
 }
 
-/// What to play, and how.
+/// A media source and its playback options.
 ///
 /// ```
 /// # use gpui_mpv::{Source, settings::AUDIO_DELAY};
@@ -33,8 +33,8 @@ impl SourceId {
 ///     .with(AUDIO_DELAY, 0.2);
 /// ```
 ///
-/// Everything here is for this source only. Its address and headers are never
-/// logged, and its `Debug` leaves them out.
+/// The address and headers are never logged, and are omitted from `Debug`
+/// output.
 #[derive(Clone, PartialEq)]
 pub struct Source {
     pub(crate) address: OsString,
@@ -43,7 +43,7 @@ pub struct Source {
 }
 
 impl Source {
-    /// Takes the path of a file or a URL, as text or as a `Path`.
+    /// Creates a source from a file path or URL.
     pub fn new(address: impl Into<OsString>) -> Self {
         Self {
             address: address.into(),
@@ -52,27 +52,27 @@ impl Source {
         }
     }
 
-    /// Starts at a position in seconds, such as where the user left off.
+    /// Sets the start position in seconds.
     pub fn start(mut self, position: f64) -> Self {
         self.settings
             .push(("start".into(), format!("{position:.3}")));
         self
     }
 
-    /// Sends an HTTP header with each request for this source.
+    /// Adds an HTTP header to every request for this source.
     ///
-    /// **If the server redirects to another one, that one gets the header too.**
-    /// So send a token only to a server that you trust with it.
+    /// **HTTP headers are also forwarded to redirect destinations.** Send
+    /// credentials only when you trust the server and its redirect
+    /// destinations.
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
         self
     }
 
-    /// Changes a setting while this source plays. What it was before comes back
-    /// afterwards.
+    /// Applies a setting to this source only. The previous value is restored
+    /// after playback.
     ///
-    /// If mpv refuses the value, that is only in the log, and the source plays
-    /// without it.
+    /// If mpv rejects the value, playback continues without the setting.
     pub fn with<T: Value>(mut self, setting: Setting<T>, value: impl Into<T>) -> Self {
         self.settings.push(setting.assign(value));
         self

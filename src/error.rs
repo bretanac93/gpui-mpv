@@ -1,10 +1,10 @@
-/// Why a [`Player`](crate::Player) could not be opened, or refused a call.
+/// An error returned by a [`Player`](crate::Player) or its constructor.
 ///
-/// Never contains the source of a video.
+/// Never contains the address of a source.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// libmpv is not installed, or not where this crate looks for it.
+    /// libmpv was not found in any of the [search locations](crate#libmpv).
     #[error(
         "libmpv was not found (tried {}). Install mpv, \
          or set GPUI_MPV_LIBMPV to the library's path.",
@@ -14,27 +14,35 @@ pub enum Error {
         /// The names and paths that were tried.
         tried: Vec<String>,
     },
-    /// libmpv is there, but its version doesn't fit.
-    #[error("libmpv does not fit: {found}. mpv 0.40 or later is needed, and on Windows 0.42.")]
+    /// The installed libmpv version is unsupported.
+    #[error(
+        "unsupported libmpv ({found}): mpv 0.40 or later is required, or 0.42 or later on Windows"
+    )]
     LibmpvUnsupported {
-        /// Its version.
+        /// The reason, such as its version.
         found: String,
     },
-    /// The window can't hold a native surface, as with X11.
-    #[error("the window can't show video: {0}")]
+    /// The window does not support native video surfaces, for example on X11.
+    #[error("the window does not support video: {0}")]
     UnsupportedWindow(&'static str),
-    /// A source or a command contains a NUL byte, or on Windows a path isn't
-    /// valid Unicode.
-    #[error("the text contains something that mpv can't take")]
+    /// A path, URL or command contains a NUL byte, or on Windows is not valid
+    /// Unicode.
+    #[error("the text contains a NUL byte or is not valid Unicode")]
     InvalidText,
     /// The player's window has closed.
     #[error("the player has shut down")]
     Closed,
-    /// A header's name is empty or has a `:`, or it has a line break, which would
-    /// make it two headers. Or its value ends with a backslash.
+    /// The player encountered an unrecoverable error, also reported by
+    /// [`PlayerEvent::Crashed`](crate::PlayerEvent::Crashed). Create a new
+    /// player to continue.
+    #[error("the player has crashed: {0}")]
+    Crashed(PlaybackError),
+    /// An HTTP header has an invalid name or value. Names must not be empty or
+    /// contain colons, commas or backslashes. Neither names nor values may
+    /// contain control characters, and values must not end with a backslash.
     #[error("an HTTP header is not valid")]
     InvalidHeader,
-    /// The system or mpv refused something that should have worked.
+    /// An unexpected system or mpv error.
     #[error("{0}")]
     Other(String),
 }
@@ -43,8 +51,7 @@ pub enum Error {
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 impl Error {
-    /// Finds the error again that went through a function returning `anyhow`'s.
-    /// Not a `From`, which would make `anyhow` part of the API.
+    /// Recovers the original error without exposing `anyhow` in the public API.
     pub(crate) fn from_internal(error: anyhow::Error) -> Self {
         error
             .downcast()
@@ -52,32 +59,32 @@ impl Error {
     }
 }
 
-/// Without the text, which can be secret.
+/// Discards the original input, because it may contain sensitive data.
 impl From<std::ffi::NulError> for Error {
     fn from(_: std::ffi::NulError) -> Self {
         Self::InvalidText
     }
 }
 
-/// Why a source could not be played, or stopped playing.
+/// The reason that playback failed.
 ///
-/// Never contains the source.
+/// Never contains the address of the source.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum PlaybackError {
-    /// It doesn't exist, may not be read, or its server didn't give it.
-    #[error("it could not be opened")]
+    /// The source is missing, inaccessible or unavailable from the server.
+    #[error("the source could not be opened")]
     Unreadable,
-    /// It is not a video or audio file that mpv knows.
-    #[error("its format is not known")]
+    /// The media format is not recognised.
+    #[error("the media format is not recognised")]
     UnknownFormat,
-    /// It has no video or audio that can be played.
-    #[error("it has nothing to play")]
+    /// The source contains no playable audio or video.
+    #[error("the source contains no playable audio or video")]
     NothingToPlay,
-    /// The window's video surface failed, so there won't be video at all.
+    /// The native video surface failed and can no longer display video.
     #[error("the video surface failed: {0}")]
     Surface(String),
-    /// Another reason, in mpv's words.
+    /// Another playback error reported by mpv.
     #[error("{0}")]
     Other(String),
 }

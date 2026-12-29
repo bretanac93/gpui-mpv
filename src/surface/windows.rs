@@ -8,7 +8,7 @@ use super::placement::{Owner, Placed, follow};
 use crate::{PresentationStats, mpv::engine::Link};
 use anyhow::{Result, anyhow};
 use gpui::{App, Bounds, EntityId, IntoElement, Pixels, Window, WindowCompositionSurface};
-use std::{any::Any, cell::Cell, rc::Rc, time::Duration};
+use std::{any::Any, cell::Cell, rc::Rc, sync::mpsc::Receiver, time::Duration};
 use windows::{
     Win32::{
         Foundation::HANDLE,
@@ -109,8 +109,12 @@ impl Surface {
     pub fn reset_timing(&self) {}
 
     /// Lets go of the swapchain, so that mpv can destroy it.
-    pub fn shut_down(self, _: Duration) -> bool {
-        self.inner.show(None).is_ok()
+    pub fn shut_down(self, _: Duration) -> Result<(), Receiver<()>> {
+        if let Err(error) = self.inner.show(None) {
+            // It holds a reference of its own, so mpv can stop all the same.
+            log::warn!("the video could not be taken out of the window: {error:#}");
+        }
+        Ok(())
     }
 }
 
@@ -147,7 +151,7 @@ impl Inner {
 
     fn show(&self, swapchain: Option<usize>) -> Result<()> {
         let platform = self.surface.platform_surface()?;
-        // gpui-fast commits a new content only along with a change of this.
+        // gpui-fast commits new surface content only when its visibility changes.
         platform.set_visible(false)?;
         set_content(platform.platform_handle()?, swapchain)?;
         self.attached.set(swapchain);
@@ -158,7 +162,7 @@ impl Inner {
 fn set_content(visual: Box<dyn Any>, swapchain: Option<usize>) -> Result<()> {
     let visual = visual
         .downcast::<IUnknown>()
-        .map_err(|_| anyhow!("gpui-fast gave no DirectComposition visual"))?
+        .map_err(|_| anyhow!("gpui-fast did not provide a DirectComposition visual"))?
         .cast::<IDCompositionVisual>()?;
     let address = swapchain.unwrap_or_default() as *mut _;
     // SAFETY: mpv published the address of its live swapchain. It keeps it while

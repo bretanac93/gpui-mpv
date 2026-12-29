@@ -1,10 +1,10 @@
-//! A surface for tests, which remembers what it was told.
+//! A mock video surface that records its placement and shutdown.
 
 use super::placement::{Owner, Placed, follow};
 use crate::{PresentationStats, mpv::engine::Link};
 use anyhow::Result;
 use gpui::{App, Bounds, EntityId, IntoElement, Pixels, Window};
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{cell::Cell, rc::Rc, sync::mpsc::Receiver, time::Duration};
 
 pub struct Surface {
     pub seen: Rc<Seen>,
@@ -17,6 +17,8 @@ pub struct Seen {
     pub bounds: Cell<Option<Bounds<Pixels>>>,
     pub awake: Cell<bool>,
     pub is_shut_down: Cell<bool>,
+    /// Makes `shut_down` time out, until this says that the surface has finished.
+    pub stuck: Cell<Option<Receiver<()>>>,
 }
 
 impl Placed for Seen {
@@ -56,8 +58,8 @@ impl Surface {
 
     pub fn reset_timing(&self) {}
 
-    pub fn shut_down(self, _: Duration) -> bool {
+    pub fn shut_down(self, _: Duration) -> Result<(), Receiver<()>> {
         self.seen.is_shut_down.set(true);
-        true
+        self.seen.stuck.take().map_or(Ok(()), Err)
     }
 }

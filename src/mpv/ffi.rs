@@ -16,11 +16,12 @@ const MINIMUM_API: (c_ulong, c_ulong) = (2, if cfg!(target_os = "windows") { 6 }
 
 pub const EVENT_SHUTDOWN: c_int = 1;
 pub const EVENT_LOG_MESSAGE: c_int = 2;
-pub const EVENT_START_FILE: c_int = 6;
 pub const EVENT_COMMAND_REPLY: c_int = 5;
+pub const EVENT_START_FILE: c_int = 6;
 pub const EVENT_END_FILE: c_int = 7;
 pub const EVENT_FILE_LOADED: c_int = 8;
 
+pub const END_FILE_REASON_EOF: c_int = 0;
 pub const END_FILE_REASON_ERROR: c_int = 4;
 pub const END_FILE_REASON_REDIRECT: c_int = 5;
 
@@ -72,8 +73,9 @@ pub struct EventLogMessage {
     pub log_level: c_int,
 }
 
-/// The leading fields of `mpv_event_end_file`. Only ever read through a pointer.
+/// `mpv_event_end_file`. Only ever read through a pointer.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct EventEndFile {
     pub reason: c_int,
     pub error: c_int,
@@ -85,6 +87,32 @@ pub struct EventEndFile {
 #[repr(C)]
 pub struct EventStartFile {
     pub playlist_entry_id: i64,
+}
+
+pub const FORMAT_NONE: c_int = 0;
+pub const FORMAT_INT64: c_int = 4;
+pub const FORMAT_NODE_MAP: c_int = 8;
+
+/// `mpv_node`, a value of any type.
+#[repr(C)]
+pub struct Node {
+    pub value: NodeValue,
+    pub format: c_int,
+}
+
+/// The fields of the union that are used here. All others fit into these.
+#[repr(C)]
+pub union NodeValue {
+    pub int64: i64,
+    pub list: *mut NodeList,
+}
+
+/// For a map, each value has the key at the same index.
+#[repr(C)]
+pub struct NodeList {
+    pub num: c_int,
+    pub values: *mut Node,
+    pub keys: *mut *mut c_char,
 }
 
 #[repr(C)]
@@ -138,7 +166,7 @@ macro_rules! api {
                         // libmpv's headers, and `_library` keeps it loaded.
                         let symbol = unsafe { library.get(concat!($symbol, "\0").as_bytes()) };
                         *symbol.map_err(|_| Error::LibmpvUnsupported {
-                            found: format!("it has no {}", $symbol),
+                            found: format!("missing symbol {}", $symbol),
                         })?
                     },)*
                     _library: library,
@@ -158,6 +186,9 @@ api! {
     set_option_string = "mpv_set_option_string":
         fn(*mut Handle, *const c_char, *const c_char) -> c_int;
     command = "mpv_command": fn(*mut Handle, *mut *const c_char) -> c_int;
+    command_ret = "mpv_command_ret":
+        fn(*mut Handle, *mut *const c_char, *mut Node) -> c_int;
+    free_node_contents = "mpv_free_node_contents": fn(*mut Node);
     command_async = "mpv_command_async":
         fn(*mut Handle, u64, *mut *const c_char) -> c_int;
     get_property_string = "mpv_get_property_string":
@@ -207,7 +238,7 @@ impl Api {
         let found = (version >> 16, version & 0xffff);
         if found.0 != MINIMUM_API.0 || found.1 < MINIMUM_API.1 {
             bail!(Error::LibmpvUnsupported {
-                found: format!("it has client API {}.{}", found.0, found.1),
+                found: format!("client API {}.{}", found.0, found.1),
             });
         }
         Ok(api)

@@ -9,14 +9,17 @@
 //! The OpenGL context's lock guards every `mpv_render_*` call. Core Animation
 //! already holds it during a callback, so a second lock could only deadlock.
 
-// Apple deprecated OpenGL. It is the only render API mpv has on macOS.
-#![allow(deprecated)]
+#![expect(
+    deprecated,
+    reason = "OpenGL is the only render API that mpv has on macOS"
+)]
 
 use crate::{
     PresentationStats,
     mpv::{
         engine::{Core, Link},
         ffi::{self, OpenGlFbo, OpenGlInitParams, RenderContext, RenderParam},
+        lock,
     },
 };
 use anyhow::{Context as _, Result, bail};
@@ -35,7 +38,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicPtr, Ordering},
-        mpsc::{self, Receiver, SyncSender},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
     thread,
     time::{Duration, Instant},
@@ -190,7 +193,7 @@ impl Renderer {
         if !is_new {
             return;
         }
-        self.timing.lock().unwrap().frame_drawn();
+        lock(&self.timing).frame_drawn();
         if on_main_thread {
             // A resize took this frame before the render thread could. mpv
             // holds the next one back for up to 200 ms unless it hears of it.
@@ -224,7 +227,7 @@ impl Renderer {
             CATransaction::flush();
         });
         {
-            let stats = &mut self.timing.lock().unwrap().stats;
+            let stats = &mut lock(&self.timing).stats;
             stats.slowest_frame = stats.slowest_frame.max(started.elapsed());
         }
         self.with_context(|| {
@@ -243,7 +246,7 @@ impl Renderer {
                         RenderParam::END,
                     ];
                     (self.core.api.render_context_render)(mpv, params.as_mut_ptr());
-                    self.timing.lock().unwrap().stats.skipped += 1;
+                    lock(&self.timing).stats.skipped += 1;
                 }
                 (self.core.api.render_context_report_swap)(mpv);
             }
@@ -441,7 +444,8 @@ pub struct Surface {
 
 impl Surface {
     pub fn attach(link: Link, window: &mut Window, cx: &mut App) -> Result<Self> {
-        let main_thread = MainThreadMarker::new().context("windows live on the main thread")?;
+        let main_thread = MainThreadMarker::new()
+            .context("the video surface must be created on the main thread")?;
         let renderer = Arc::new(Renderer::new(link.core())?);
         let layer = VideoLayer::new(renderer.clone());
         let view = VideoView::new(layer.clone(), main_thread);
@@ -489,25 +493,29 @@ impl Surface {
     }
 
     pub fn stats(&self) -> PresentationStats {
-        self.renderer.timing.lock().unwrap().stats
+        lock(&self.renderer.timing).stats
     }
 
     /// Starts the longest gap and the slowest frame over.
     pub fn reset_timing(&self) {
-        let mut timing = self.renderer.timing.lock().unwrap();
+        let mut timing = lock(&self.renderer.timing);
         timing.stats.longest_gap = Duration::ZERO;
         timing.stats.longest_gap_frame = 0;
         timing.stats.slowest_frame = Duration::ZERO;
         timing.last_frame = None;
     }
 
-    /// Stops rendering and frees mpv's render context, and reports whether that
-    /// finished within `timeout`.
-    pub fn shut_down(self, timeout: Duration) -> bool {
+    /// Stops rendering and frees mpv's render context. If that takes longer than
+    /// `timeout`, returns what tells when it has finished.
+    pub fn shut_down(self, timeout: Duration) -> Result<(), Receiver<()>> {
         self.stopping.store(true, Ordering::Release);
         // A full channel means that the thread is about to wake up anyway.
         self.wake.try_send(Wake::Stop).ok();
-        self.finished.recv_timeout(timeout).is_ok()
+        match self.finished.recv_timeout(timeout) {
+            Err(RecvTimeoutError::Timeout) => Err(self.finished),
+            // Disconnected means that the thread is gone.
+            _ => Ok(()),
+        }
     }
 }
 
@@ -547,7 +555,7 @@ fn render(
         unsafe { (api.render_context_free)(mpv) };
     });
     drop(wake);
-    log::debug!("{:?}", renderer.timing.lock().unwrap().stats);
+    log::debug!("{:?}", lock(&renderer.timing).stats);
     Ok(())
 }
 

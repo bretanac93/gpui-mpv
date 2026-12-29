@@ -8,8 +8,8 @@ use crate::{
 
 /// The element that shows a [`Player`]'s video, with its children on top.
 ///
-/// It fills its parent unless it is given a size. The video keeps its aspect
-/// ratio inside it, with black bars around it.
+/// Fills its parent unless it is given a size. The video keeps its aspect
+/// ratio, with black bars where necessary.
 ///
 /// ```no_run
 /// # use gpui_mpv::{Player, VideoView, gpui::{self, prelude::*, *}};
@@ -20,13 +20,14 @@ use crate::{
 /// # }
 /// ```
 ///
-/// - Children are positioned within the view. Call `occlude` on those that take
-///   the mouse, or on macOS the video takes it instead. To get clicks and mouse
-///   moves on the video itself, add a child that covers it and occludes.
-/// - Paint no background behind it. On Linux the video shows through the
-///   window, so anything there would hide it.
-/// - The video hides while no view of it is painted, and plays on. Only one
-///   view can show it at a time, and only in the player's own window.
+/// - Children are positioned within the view. On macOS, call `occlude()` on
+///   interactive children to prevent the native video view from intercepting
+///   mouse events. To handle events over the entire video, add a full-size
+///   child with `occlude()`.
+/// - Leave the background behind the view transparent. On Linux, an opaque
+///   background hides the video.
+/// - Playback continues while the video is hidden. Only one view can display a
+///   player at a time, and it must belong to the player's window.
 #[derive(IntoElement)]
 pub struct VideoView {
     player: Entity<Player>,
@@ -35,7 +36,7 @@ pub struct VideoView {
 }
 
 impl VideoView {
-    /// Shows the video of this player, which has to be in the same window.
+    /// Creates a view of a player. Both must belong to the same window.
     pub fn new(player: &Entity<Player>) -> Self {
         Self {
             player: player.clone(),

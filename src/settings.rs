@@ -1,14 +1,15 @@
 //! mpv's options with their types.
 //!
-//! A [`Setting`] works at three moments:
+//! A [`Setting`] can be applied at startup, to an individual source, or during
+//! playback:
 //!
 //! ```no_run
 //! # use gpui_mpv::{Player, PlayerOptions, Source, settings::*, gpui::*};
 //! # fn example(window: &mut Window, cx: &mut App) -> gpui_mpv::Result<()> {
-//! // For the player.
+//! // At startup.
 //! let options = PlayerOptions::new().with(HWDEC, HardwareDecoding::Off);
 //! let player = Player::open_with(options, window, cx)?;
-//! // For one video. What it was before comes back afterwards.
+//! // For this source only.
 //! let source = Source::new("film.mkv").with(DEINTERLACE, Deinterlace::Auto);
 //! player.read(cx).load(source)?;
 //! // During playback.
@@ -17,8 +18,8 @@
 //! # }
 //! ```
 //!
-//! This module has the common ones. Declare others from
-//! [mpv's manual](https://mpv.io/manual/stable/#options) in the same way:
+//! Common options are predefined. Declare others from [mpv's
+//! manual](https://mpv.io/manual/stable/#options):
 //!
 //! ```
 //! use gpui_mpv::settings::Setting;
@@ -29,9 +30,9 @@ use std::{borrow::Cow, marker::PhantomData};
 
 /// An mpv option that can be read and changed.
 ///
-/// The type is what the caller says it is. If mpv refuses a value, as when it
-/// is out of range, the setting stays as it was, with a
-/// [`PlayerEvent::CommandFailed`](crate::PlayerEvent::CommandFailed).
+/// For custom settings, choose a Rust type that is compatible with the mpv
+/// option. A rejected value leaves the setting unchanged and is reported
+/// through [`PlayerEvent::CommandFailed`](crate::PlayerEvent::CommandFailed).
 ///
 /// See [`Player::set`](crate::Player::set), [`watch`](crate::Player::watch),
 /// [`adjust`](crate::Player::adjust) and [`toggle`](crate::Player::toggle).
@@ -41,7 +42,8 @@ pub struct Setting<T> {
     value: PhantomData<fn() -> T>,
 }
 
-/// A value of mpv's that can only be read, with [`Player::watch`](crate::Player::watch).
+/// A read-only mpv property, observable through
+/// [`Player::watch`](crate::Player::watch).
 #[derive(Clone, Debug)]
 pub struct Property<T> {
     name: Cow<'static, str>,
@@ -76,7 +78,8 @@ impl<T: Value> Property<T> {
         }
     }
 
-    /// For a name that has a number in it, such as `chapter-list/2/title`.
+    /// Declares a property whose name is computed, such as
+    /// `chapter-list/2/title`.
     pub fn from_name(name: String) -> Self {
         Self {
             name: Cow::Owned(name),
@@ -99,15 +102,16 @@ impl<T> From<Setting<T>> for Property<T> {
     }
 }
 
-/// A type that mpv's text can be turned into, and back.
+/// A type that converts to and from mpv's text values.
 pub trait Value: Sized {
-    /// The text that mpv takes for this value.
+    /// Formats the value for mpv.
     fn to_mpv(&self) -> String;
-    /// The value for a text of mpv's. `None` if it isn't one of this type.
+    /// Parses an mpv value. Returns `None` if the text cannot be converted to
+    /// this type.
     fn from_mpv(text: &str) -> Option<Self>;
 }
 
-/// A [`Value`] that can go up and down, with [`Player::adjust`](crate::Player::adjust).
+/// A numeric [`Value`], supported by [`Player::adjust`](crate::Player::adjust).
 pub trait Number: Value {}
 
 macro_rules! number {
@@ -175,9 +179,9 @@ pub(crate) const HARDWARE_DECODERS: &str = if cfg!(target_os = "macos") {
 choices! {
     /// See [`HWDEC`].
     HardwareDecoding {
-        /// Where the hardware can, and in software otherwise.
+        /// Hardware decoding when available, with software fallback.
         On = HARDWARE_DECODERS,
-        /// Always in software.
+        /// Software decoding only.
         Off = "no",
     }
 
@@ -194,25 +198,27 @@ choices! {
     Repeat {
         /// Stops at the end.
         Off = "no",
-        /// Starts again at the end, without a [`PlayerEvent::Ended`](crate::PlayerEvent::Ended).
+        /// Repeats indefinitely, without a
+        /// [`PlayerEvent::Ended`](crate::PlayerEvent::Ended).
         Forever = "inf",
     }
     /// See [`AUDIO_CHANNELS`].
     AudioChannels {
-        /// All of the source's channels, if the device says it takes them.
+        /// All of the source's channels, if the device reports support for
+        /// them.
         Auto = "auto",
-        /// Only layouts that are sure to work, which can mean stereo.
+        /// Conservative channel layouts only, which may result in stereo.
         AutoSafe = "auto-safe",
-        /// Two channels, with the others mixed in.
+        /// Two channels, downmixed if necessary.
         Stereo = "stereo",
     }
     /// See [`SUBTITLE_STYLE`].
     SubtitleStyle {
-        /// Exactly as the source has it. [`SUBTITLE_SCALE`] does nothing.
+        /// The source's styling. [`SUBTITLE_SCALE`] has no effect.
         Original = "no",
-        /// As the source has it, but scaled.
+        /// The source's styling, scaled by [`SUBTITLE_SCALE`].
         Scaled = "scale",
-        /// The player's, whatever the source has.
+        /// The player's styling, overriding the source's.
         Forced = "force",
         /// Plain text.
         Stripped = "strip",
@@ -233,48 +239,52 @@ impl Value for bool {
     }
 }
 
-/// In seconds. More makes the sound later. Back to 0 for each new source.
+/// Audio delay in seconds. Positive values delay the audio. Resets to 0 for
+/// each source.
 pub const AUDIO_DELAY: Setting<f64> = Setting::new("audio-delay");
-/// Which speakers to use.
+/// The audio channel layout.
 pub const AUDIO_CHANNELS: Setting<AudioChannels> = Setting::new("audio-channels");
-/// What the system's volume mixer calls the app. For [`PlayerOptions`](crate::PlayerOptions).
+/// The app's name in the system's volume mixer. Set it in
+/// [`PlayerOptions`](crate::PlayerOptions).
 pub const MIXER_NAME: Setting<String> = Setting::new("audio-client-name");
 
-/// In seconds. More makes subtitles later. Back to 0 for each new source.
+/// Subtitle delay in seconds. Positive values delay subtitles. Resets to 0 for
+/// each source.
 pub const SUBTITLE_DELAY: Setting<f64> = Setting::new("sub-delay");
-/// 1 is the normal size.
+/// Subtitle size factor. 1 is the normal size.
 pub const SUBTITLE_SCALE: Setting<f64> = Setting::new("sub-scale");
-/// In percent of the height, from 0 at the top to 150. 100 is the normal place.
+/// Vertical subtitle position, from 0 (top) to 150. 100 is the default.
 pub const SUBTITLE_POSITION: Setting<f64> = Setting::new("sub-pos");
-/// Whether subtitles show. The track stays selected.
+/// Whether subtitles are visible. The track remains selected.
 pub const SUBTITLE_VISIBLE: Setting<bool> = Setting::new("sub-visibility");
-/// How much of a styled (ASS) subtitle's own look to keep.
+/// How the styling of ASS subtitles is applied.
 pub const SUBTITLE_STYLE: Setting<SubtitleStyle> = Setting::new("sub-ass-override");
 
 /// Whether the graphics hardware decodes the video. On by default.
 pub const HWDEC: Setting<HardwareDecoding> = Setting::new("hwdec");
-/// Removes the comb pattern of old interlaced video.
+/// Deinterlacing, for interlaced video.
 pub const DEINTERLACE: Setting<Deinterlace> = Setting::new("deinterlace");
-/// How much of the black bars to crop away, from 0 to 1.
+/// How far to zoom in to crop black bars, from 0 to 1.
 pub const CROP_BARS: Setting<f64> = Setting::new("panscan");
-/// From -100 to 100.
+/// Brightness, from -100 to 100.
 pub const BRIGHTNESS: Setting<f64> = Setting::new("brightness");
-/// From -100 to 100.
+/// Contrast, from -100 to 100.
 pub const CONTRAST: Setting<f64> = Setting::new("contrast");
 
-/// What to do at the end of the source.
+/// Whether to repeat the source.
 pub const REPEAT: Setting<Repeat> = Setting::new("loop-file");
-/// The current chapter, counted from 0. Setting it jumps there.
-pub const CHAPTER: Setting<i64> = Setting::new("chapter");
-/// How many chapters the source has.
+/// The current chapter, counted from 0. Change it with
+/// [`Player::seek_to_chapter`](crate::Player::seek_to_chapter).
+pub const CHAPTER: Property<i64> = Property::new("chapter");
+/// The number of chapters.
 pub const CHAPTER_COUNT: Property<i64> = Property::new("chapters");
-/// The source's own title, or its file name if it has none.
+/// The source's title, or its file name if it has none.
 pub const MEDIA_TITLE: Property<String> = Property::new("media-title");
-/// In bits per second.
+/// Video bitrate in bits per second.
 pub const VIDEO_BITRATE: Property<i64> = Property::new("video-bitrate");
-/// In bits per second.
+/// Audio bitrate in bits per second.
 pub const AUDIO_BITRATE: Property<i64> = Property::new("audio-bitrate");
-/// What the player calls itself to web servers.
+/// The HTTP user agent.
 pub const USER_AGENT: Setting<String> = Setting::new("user-agent");
 
 #[cfg(test)]

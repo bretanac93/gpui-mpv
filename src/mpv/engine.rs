@@ -1,19 +1,20 @@
-//! The mpv core: options, commands and the playback state. The same on every OS.
+//! Platform-independent management of mpv options, commands and playback state.
 //!
 //! One thread makes every ordinary libmpv call. The UI sends it commands and
 //! reads the latest state, so a slow libmpv call never blocks gpui.
 
 use super::{
     ffi::{self, Api, Handle},
-    log::Filter,
+    lock,
+    log::is_safe,
 };
 use crate::{
     Diagnostics, PlaybackError, PlaybackState, PlayerEvent, Source, SourceId, Track, TrackKind,
     settings::HARDWARE_DECODERS, source::address, state::Watched,
 };
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::{CStr, CString, NulError, OsStr, c_int},
     future::poll_fn,
     path::Path,
@@ -21,7 +22,7 @@ use std::{
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, Sender},
+        mpsc::{self, Receiver, Sender, TryRecvError},
     },
     task::{Poll, Waker},
     thread,
@@ -92,8 +93,6 @@ enum Request {
         id: SourceId,
         address: CString,
         options: CString,
-        /// Must not be logged, and nor must the address.
-        secrets: Vec<String>,
     },
     Watch(CString),
     Unwatch(CString),
@@ -138,7 +137,12 @@ pub struct Link {
 #[derive(Default)]
 struct Shared {
     state: Mutex<Arc<PlaybackState>>,
-    events: Mutex<Vec<PlayerEvent>>,
+    events: Mutex<VecDeque<PlayerEvent>>,
+    /// The source that the app asked for last, which the player thread may not
+    /// have heard of yet.
+    wanted: Mutex<Option<SourceId>>,
+    /// Why nothing can be played any more.
+    crash: Mutex<Option<PlaybackError>>,
     changed: AtomicBool,
     /// The task that waits for `changed`.
     waker: Mutex<Option<Waker>>,
@@ -147,9 +151,15 @@ struct Shared {
 impl Shared {
     fn wake_ui(&self) {
         self.changed.store(true, Ordering::Release);
-        if let Some(waker) = self.waker.lock().unwrap().take() {
+        if let Some(waker) = lock(&self.waker).take() {
             waker.wake();
         }
+    }
+
+    /// Before the event about it, so that nobody can load something in between.
+    fn crash(&self, error: PlaybackError) -> PlayerEvent {
+        *lock(&self.crash) = Some(error.clone());
+        PlayerEvent::Crashed(error)
     }
 }
 
@@ -160,7 +170,7 @@ impl Link {
     }
 
     pub fn state(&self) -> Arc<PlaybackState> {
-        self.shared.state.lock().unwrap().clone()
+        lock(&self.shared.state).clone()
     }
 
     /// Waits until the state, the events or the surface have changed since the
@@ -169,7 +179,7 @@ impl Link {
         let shared = self.shared.clone();
         poll_fn(move |cx| {
             // Before the check, or a change in between would wake nobody.
-            *shared.waker.lock().unwrap() = Some(cx.waker().clone());
+            *lock(&shared.waker) = Some(cx.waker().clone());
             match shared.changed.swap(false, Ordering::Acquire) {
                 true => Poll::Ready(()),
                 false => Poll::Pending,
@@ -183,21 +193,32 @@ impl Link {
         self.shared.wake_ui();
     }
 
-    /// The events since the last call. Read the state after this, and it is
-    /// at least as new as they are.
-    pub fn take_events(&self) -> Vec<PlayerEvent> {
-        std::mem::take(&mut self.shared.events.lock().unwrap())
+    /// The next event, if any. The state is at least as new as it is. Leaves out
+    /// those of a source that the app has replaced since.
+    pub fn next_event(&self) -> Option<PlayerEvent> {
+        let wanted = *lock(&self.shared.wanted);
+        let mut events = lock(&self.shared.events);
+        std::iter::from_fn(|| events.pop_front()).find(|event| match event {
+            PlayerEvent::Loaded { id }
+            | PlayerEvent::Ended { id }
+            | PlayerEvent::Failed { id, .. } => Some(*id) == wanted,
+            PlayerEvent::Crashed(_) | PlayerEvent::CommandFailed { .. } => true,
+        })
+    }
+
+    pub fn crash(&self) -> Option<PlaybackError> {
+        lock(&self.shared.crash).clone()
     }
 
     pub fn load(&self, source: &Source) -> crate::Result<SourceId> {
         let id = SourceId::next();
-        let secrets = source.headers.iter().map(|(_, value)| value.clone());
-        self.send(Request::Load {
+        let request = Request::Load {
             id,
             address: address(&source.address)?,
             options: CString::new(source.options()?)?,
-            secrets: secrets.collect(),
-        });
+        };
+        *lock(&self.shared.wanted) = Some(id);
+        self.send(request);
         Ok(id)
     }
 
@@ -206,7 +227,7 @@ impl Link {
     pub fn watch(&self, name: &str) {
         match CString::new(name) {
             Ok(name) => self.send(Request::Watch(name)),
-            Err(e) => log::warn!("not a name of mpv's: {e}"),
+            Err(e) => log::warn!("invalid mpv property name: {e}"),
         }
     }
 
@@ -217,6 +238,7 @@ impl Link {
     }
 
     pub fn stop(&self) {
+        *lock(&self.shared.wanted) = None;
         self.send(Request::Stop);
     }
 
@@ -263,7 +285,11 @@ impl Link {
     }
 
     fn send(&self, request: Request) {
-        let is_live = self.core.is_live.read().unwrap();
+        let is_live = self
+            .core
+            .is_live
+            .read()
+            .expect("no thread panics while it holds the lock");
         if *is_live && self.requests.send(request).is_ok() {
             // SAFETY: The handle is live for as long as `is_live` is held.
             unsafe { (self.core.api.wakeup)(self.core.handle) };
@@ -293,17 +319,25 @@ impl Engine {
         let shared = Arc::<Shared>::default();
         let (requests, received) = mpsc::channel();
         let (finish, finished) = mpsc::channel();
-        thread::Builder::new().name("mpv-player".into()).spawn({
+        let spawned = thread::Builder::new().name("mpv-player".into()).spawn({
             let core = core.clone();
             let shared = shared.clone();
             move || {
                 run(&core, &received, &shared);
-                *core.is_live.write().unwrap() = false;
+                *core
+                    .is_live
+                    .write()
+                    .expect("no thread panics while it holds the lock") = false;
                 // SAFETY: The surface is gone, so nothing uses the handle after this.
                 unsafe { (core.api.terminate_destroy)(core.handle) };
                 finish.send(()).ok();
             }
-        })?;
+        });
+        if let Err(error) = spawned {
+            // SAFETY: The thread that would have used the handle doesn't exist.
+            unsafe { (core.api.terminate_destroy)(handle) };
+            return Err(error.into());
+        }
         Ok(Self {
             link: Link {
                 core,
@@ -326,6 +360,22 @@ impl Engine {
         self.link.send(Request::Quit);
         self.finished.recv_timeout(timeout).is_ok()
     }
+
+    /// Mutes and stops playback immediately, then destroys the core once
+    /// `surface` signals that the video surface has shut down.
+    pub fn shut_down_after(self, surface: Receiver<()>) {
+        self.link.set("mute", "yes");
+        self.link.stop();
+        let waiting = thread::Builder::new().name("mpv-cleanup".into());
+        let spawned = waiting.spawn(move || {
+            // An error means that the surface's thread is gone too.
+            surface.recv().ok();
+            self.link.send(Request::Quit);
+        });
+        if let Err(error) = spawned {
+            log::error!("could not start the cleanup thread, so mpv remains allocated: {error}");
+        }
+    }
 }
 
 fn failed(source: Option<SourceId>, error: &Option<PlaybackError>) -> Option<PlayerEvent> {
@@ -344,9 +394,11 @@ fn command_failed(command: &str, error: &anyhow::Error) -> PlayerEvent {
 
 fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
     let mut source = None;
-    // Of the source, in mpv's playlist. More than one if it is a playlist.
-    let mut entries = 0..0;
+    // What the source is in mpv's playlist. More than one if it is a playlist.
+    let mut entries = BTreeSet::new();
     let mut started = 0;
+    // The end of the last entry that ended, until another one starts.
+    let mut last_end: Option<ffi::EventEndFile> = None;
     let mut error = None;
     // Told to the UI along with a state that is no older.
     let mut events = Vec::new();
@@ -356,12 +408,10 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
     // mpv would open a window of its own for a file that loads too early.
     let mut surface_ready = false;
     let mut waiting = None;
-    // mpv takes subtitles only for a source that has loaded.
-    let mut loaded = false;
-    let mut loading = false;
+    let mut phase = Phase::Idle;
+    // mpv takes them only for a source that has loaded.
     let mut subtitles = Vec::new();
-    let mut watched = BTreeMap::new();
-    let mut filter = Filter::default();
+    let mut watched = BTreeMap::<CString, Watching>::new();
     let mut next_state = Instant::now();
     loop {
         // SAFETY: This is the only thread that waits for events.
@@ -371,12 +421,12 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                 // The app sent mpv's `quit`. The surface still uses the handle,
                 // so it has to stay until the player shuts down.
                 let error = PlaybackError::Other("mpv has quit".into());
-                *shared.state.lock().unwrap() = Arc::new(PlaybackState {
+                *lock(&shared.state) = Arc::new(PlaybackState {
                     error: Some(error.clone()),
                     ..Default::default()
                 });
-                events.push(PlayerEvent::Crashed(error));
-                shared.events.lock().unwrap().append(&mut events);
+                events.push(shared.crash(error));
+                lock(&shared.events).extend(events);
                 shared.wake_ui();
                 while requests
                     .recv()
@@ -388,6 +438,12 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                 // SAFETY: libmpv sets `data` to this struct for this event, and
                 // it is valid until the next `wait_event`.
                 started = unsafe { &*event.data.cast::<ffi::EventStartFile>() }.playlist_entry_id;
+                if entries.contains(&started) {
+                    last_end = None;
+                    phase = Phase::Loading;
+                    position = None;
+                    next_state = Instant::now();
+                }
             }
             // Of a source that another one has replaced by now.
             ffi::EVENT_FILE_LOADED if !entries.contains(&started) => {}
@@ -395,26 +451,23 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                 error = None;
                 ended = false;
                 tracks = TrackList::default();
-                loaded = true;
-                loading = false;
+                phase = Phase::Loaded;
                 events.extend(source.map(|id| PlayerEvent::Loaded { id }));
             }
             ffi::EVENT_END_FILE => {
                 // SAFETY: libmpv sets `data` to this struct for this event, and
                 // it is valid until the next `wait_event`.
-                let end = unsafe { &*event.data.cast::<ffi::EventEndFile>() };
-                next_state = Instant::now();
+                let end = unsafe { *event.data.cast::<ffi::EventEndFile>() };
                 if entries.contains(&end.playlist_entry_id) {
-                    loaded = false;
-                    let inserted = i64::from(end.playlist_insert_num_entries);
-                    if end.reason == ffi::END_FILE_REASON_REDIRECT && inserted > 0 {
-                        // It was a playlist, and these take its place.
-                        entries = end.playlist_insert_id..end.playlist_insert_id + inserted;
+                    if phase == Phase::Loaded {
+                        phase = Phase::Idle;
                     }
-                    if end.reason == ffi::END_FILE_REASON_ERROR {
-                        loading = false;
-                        error = core.playback_error(end.error);
-                        events.extend(failed(source, &error));
+                    last_end = Some(end);
+                    next_state = Instant::now();
+                    if end.reason == ffi::END_FILE_REASON_REDIRECT {
+                        // It was a playlist, which these take the place of.
+                        let first = end.playlist_insert_id;
+                        entries.extend(first..first + i64::from(end.playlist_insert_num_entries));
                     }
                 }
             }
@@ -427,7 +480,7 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                     let prefix = CStr::from_ptr(message.prefix).to_string_lossy();
                     (message, prefix, text)
                 };
-                if filter.allows(&text) {
+                if is_safe(&prefix, &text) {
                     let level = match message.log_level {
                         ffi::LOG_LEVEL_WARN => log::Level::Warn,
                         ffi::LOG_LEVEL_INFO => log::Level::Info,
@@ -446,7 +499,13 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
             }
             _ => {}
         }
-        while let Ok(request) = requests.try_recv() {
+        loop {
+            let request = match requests.try_recv() {
+                Ok(request) => request,
+                Err(TryRecvError::Empty) => break,
+                // Nobody is left who could ask it to quit.
+                Err(TryRecvError::Disconnected) => return,
+            };
             next_state = Instant::now();
             match request {
                 Request::Command(args) => {
@@ -467,66 +526,95 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                     id,
                     address,
                     options,
-                    secrets,
                 } => {
-                    secrets.iter().for_each(|secret| filter.add(secret));
-                    filter.add_address(&address.to_string_lossy());
+                    // Queued before the app received the crash event.
+                    if lock(&shared.crash).is_some() {
+                        continue;
+                    }
                     waiting = Some((address, options));
                     source = Some(id);
-                    entries = 0..0;
+                    entries.clear();
+                    last_end = None;
                     position = None;
                     error = None;
-                    loaded = false;
-                    loading = true;
+                    phase = Phase::Loading;
                     subtitles.clear();
                 }
                 Request::Stop => {
                     waiting = None;
                     source = None;
-                    entries = 0..0;
-                    loaded = false;
-                    loading = false;
+                    entries.clear();
+                    last_end = None;
+                    phase = Phase::Idle;
                     subtitles.clear();
                     error = None;
                     position = None;
                     core.command(&[c"stop"]).ok();
                 }
-                Request::AddSubtitle(source) => {
-                    filter.add_address(&source.to_string_lossy());
-                    subtitles.push(source);
+                Request::AddSubtitle(_) if source.is_none() => {
+                    events.push(command_failed("sub-add", &anyhow!("nothing is loaded")));
                 }
+                Request::AddSubtitle(subtitle) => subtitles.push(subtitle),
                 Request::Watch(name) => {
-                    *watched.entry(name).or_insert(0) += 1;
+                    let is_option = core.is_option(&name);
+                    let watching = Watching {
+                        count: 0,
+                        is_option,
+                    };
+                    watched.entry(name).or_insert(watching).count += 1;
                 }
                 Request::Unwatch(name) => {
-                    if let Some(count) = watched.get_mut(&name) {
-                        *count -= 1;
+                    if let Some(watching) = watched.get_mut(&name) {
+                        watching.count -= 1;
                     }
-                    watched.retain(|_, count: &mut usize| *count > 0);
+                    watched.retain(|_, watching| watching.count > 0);
                 }
                 Request::SurfaceReady => surface_ready = true,
                 #[cfg(not(target_os = "windows"))]
                 Request::SurfaceFailed(e) => {
                     let e = PlaybackError::Surface(e);
-                    loading = false;
                     error = Some(e.clone());
-                    events.push(PlayerEvent::Crashed(e));
+                    events.push(shared.crash(e));
+                    // Or it would go on without a picture.
+                    core.command(&[c"stop"]).ok();
+                    waiting = None;
+                    entries.clear();
+                    last_end = None;
+                    phase = Phase::Idle;
                 }
                 Request::Quit => return,
             }
             if surface_ready && let Some((address, options)) = waiting.take() {
-                error = core
-                    .command(&[c"loadfile", &address, c"replace", c"-1", &options])
-                    .err()
-                    .map(|e| PlaybackError::Other(e.to_string()));
-                loading = error.is_none();
-                events.extend(failed(source, &error));
-                // `replace` leaves only this one in mpv's playlist.
-                if let Some(entry) = core.parsed::<i64>(c"playlist/0/id") {
-                    entries = entry..entry + 1;
+                match core.load(&address, &options) {
+                    Ok(entry) => {
+                        entries.insert(entry);
+                    }
+                    Err(e) => {
+                        phase = Phase::Idle;
+                        error = Some(PlaybackError::Other(e.to_string()));
+                        events.extend(failed(source, &error));
+                    }
                 }
             }
         }
+        // A playlist goes on after an entry that ends or fails, so only mpv
+        // having nothing more of the source to play is its end.
+        if let Some(end) = last_end
+            && (core.flag(c"idle-active") || !entries.contains(&started))
+        {
+            last_end = None;
+            phase = Phase::Idle;
+            next_state = Instant::now();
+            match end.reason {
+                ffi::END_FILE_REASON_EOF => phase = Phase::Ended,
+                ffi::END_FILE_REASON_ERROR => error = core.playback_error(end.error),
+                // A playlist without entries.
+                ffi::END_FILE_REASON_REDIRECT => error = Some(PlaybackError::NothingToPlay),
+                _ => {}
+            }
+            events.extend(failed(source, &error));
+        }
+        let loaded = phase == Phase::Loaded;
         if loaded {
             for subtitle in subtitles.drain(..) {
                 if let Err(e) = core.add_subtitle(&subtitle) {
@@ -550,9 +638,9 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                 duration: core.parsed(c"duration").filter(|_| loaded),
                 buffered_to: core.parsed(c"demuxer-cache-time").filter(|_| loaded),
                 paused: core.flag(c"pause"),
-                loading,
-                buffering: core.flag(c"paused-for-cache"),
-                ended: loaded && core.flag(c"eof-reached"),
+                loading: phase == Phase::Loading,
+                buffering: loaded && core.flag(c"paused-for-cache"),
+                ended: phase == Phase::Ended || loaded && core.flag(c"eof-reached"),
                 volume_percent: core.parsed(c"volume").unwrap_or(100.),
                 muted: core.flag(c"mute"),
                 speed: core.parsed(c"speed").unwrap_or(1.),
@@ -560,20 +648,19 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                 error: error.clone(),
                 watched: Watched(
                     watched
-                        .keys()
-                        .map(|name: &CString| (name.to_string_lossy().into(), core.text(name)))
+                        .iter()
+                        .map(|(name, watching)| {
+                            let value = core.text(name).filter(|_| loaded || watching.is_option);
+                            (name.to_string_lossy().into(), value)
+                        })
                         .collect(),
                 ),
-                diagnostics: Diagnostics {
-                    mpv_version: core.text(c"mpv-version"),
-                    codec: core.text(c"video-format"),
-                    width: core.parsed(c"width").filter(|_| loaded),
-                    height: core.parsed(c"height"),
-                    fps: core.parsed(c"container-fps"),
-                    hwdec: core.text(c"hwdec-current"),
-                    vo_drops: core.parsed(c"frame-drop-count").unwrap_or(0),
-                    decoder_drops: core.parsed(c"decoder-frame-drop-count").unwrap_or(0),
-                    av_offset: core.parsed(c"avsync"),
+                diagnostics: match loaded {
+                    true => core.diagnostics(),
+                    false => Diagnostics {
+                        mpv_version: core.text(c"mpv-version"),
+                        ..Default::default()
+                    },
                 },
                 #[cfg(target_os = "windows")]
                 swapchain: core.parsed(c"display-swapchain"),
@@ -582,18 +669,37 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
             if !std::mem::replace(&mut ended, current.ended) && ended {
                 events.extend(source.map(|id| PlayerEvent::Ended { id }));
             }
-            let mut state = shared.state.lock().unwrap();
+            let mut state = lock(&shared.state);
             let changed = **state != current;
             if changed {
                 *state = Arc::new(current);
             }
             drop(state);
             if changed || !events.is_empty() {
-                shared.events.lock().unwrap().append(&mut events);
+                lock(&shared.events).extend(events.drain(..));
                 shared.wake_ui();
             }
         }
     }
+}
+
+/// How far the source is.
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    /// There is none, or it has failed.
+    Idle,
+    Loading,
+    Loaded,
+    /// mpv unloaded it at its end, as it does without `keep-open`.
+    Ended,
+}
+
+/// A value that the app watches.
+struct Watching {
+    /// How often it asked for it.
+    count: usize,
+    /// Unlike other properties, these don't depend on the source.
+    is_option: bool,
 }
 
 /// The tracks, read again only when their number or the selection changes: a
@@ -674,6 +780,68 @@ impl Core {
             .check(unsafe { (self.api.command)(self.handle, args.as_mut_ptr()) })
     }
 
+    /// Plays a source in place of the current one, and returns its place in mpv's
+    /// playlist. Asking for that later could give that of its first entry.
+    fn load(&self, address: &CStr, options: &CStr) -> Result<i64> {
+        let mut args = [
+            c"loadfile".as_ptr(),
+            address.as_ptr(),
+            c"replace".as_ptr(),
+            c"-1".as_ptr(),
+            options.as_ptr(),
+            std::ptr::null(),
+        ];
+        let mut result = ffi::Node {
+            value: ffi::NodeValue { int64: 0 },
+            format: ffi::FORMAT_NONE,
+        };
+        // SAFETY: The handle is live, the array is null-terminated and outlives
+        // the call along with its strings, and `result` can be written to.
+        self.api.check(unsafe {
+            (self.api.command_ret)(self.handle, args.as_mut_ptr(), &mut result)
+        })?;
+        // SAFETY: mpv filled `result`, and `format` says which field it used. A
+        // map has `num` keys and values.
+        let entry = unsafe {
+            match result.format {
+                ffi::FORMAT_NODE_MAP => {
+                    let list = &*result.value.list;
+                    (0..list.num as usize)
+                        .filter(|&i| {
+                            CStr::from_ptr(*list.keys.add(i)) == c"playlist_entry_id"
+                                && (*list.values.add(i)).format == ffi::FORMAT_INT64
+                        })
+                        .map(|i| (*list.values.add(i)).value.int64)
+                        .next()
+                }
+                _ => None,
+            }
+        };
+        // SAFETY: mpv allocated what is in `result`, which isn't used any more.
+        unsafe { (self.api.free_node_contents)(&mut result) };
+        entry.context("mpv did not return a playlist entry for the source")
+    }
+
+    /// Whether this is an option, and not a property of what plays.
+    fn is_option(&self, name: &CStr) -> bool {
+        let info = format!("option-info/{}/name", name.to_string_lossy());
+        CString::new(info).is_ok_and(|info| self.text(&info).is_some())
+    }
+
+    fn diagnostics(&self) -> Diagnostics {
+        Diagnostics {
+            mpv_version: self.text(c"mpv-version"),
+            codec: self.text(c"video-format"),
+            width: self.parsed(c"width"),
+            height: self.parsed(c"height"),
+            fps: self.parsed(c"container-fps"),
+            hwdec: self.text(c"hwdec-current"),
+            vo_drops: self.parsed(c"frame-drop-count").unwrap_or(0),
+            decoder_drops: self.parsed(c"decoder-frame-drop-count").unwrap_or(0),
+            av_offset: self.parsed(c"avsync"),
+        }
+    }
+
     /// Doesn't wait for the file, which can come from a slow server. The reply
     /// is an event.
     fn add_subtitle(&self, source: &CStr) -> Result<()> {
@@ -745,11 +913,12 @@ mod tests {
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,
+        sync::atomic::AtomicU32,
     };
 
-    /// Works without a sound card, where mpv would select no audio track.
+    /// Uses null audio output, so that tests do not need an audio device.
     fn silent(settings: &[(String, String)]) -> Result<Engine> {
-        // Without a picture, a paused position is off by what is buffered.
+        // A small buffer keeps positions exact in audio-only playback.
         let silence = [("ao", "null"), ("ao-null-buffer", "0.02")];
         let silence = silence.map(|(name, value)| (name.into(), value.into()));
         Engine::new(&[&silence, settings].concat(), None)
@@ -762,6 +931,49 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    fn events(link: &Link) -> Vec<PlayerEvent> {
+        std::iter::from_fn(|| link.next_event()).collect()
+    }
+
+    /// Plays a playlist with these lines up to its end, and returns what it told.
+    fn play_list(settings: &[(String, String)], lines: &[&str]) -> (Vec<PlayerEvent>, SourceId) {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let number = COUNT.fetch_add(1, Ordering::Relaxed);
+        let path = format!("gpui-mpv-{}-{number}.m3u", std::process::id());
+        let path = std::env::temp_dir().join(path);
+        let media = std::fs::canonicalize("media").unwrap();
+        std::fs::write(
+            &path,
+            lines.join("\n").replace("DIR", media.to_str().unwrap()),
+        )
+        .unwrap();
+        let engine = silent(settings).unwrap();
+        let link = engine.link().clone();
+        link.surface_ready();
+        let id = link.load(&path.clone().into()).unwrap();
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !seen
+            .iter()
+            .any(|e| matches!(e, PlayerEvent::Ended { .. } | PlayerEvent::Failed { .. }))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "no end: {seen:?} {:?}",
+                link.state()
+            );
+            seen.extend(events(&link));
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Nothing may come after the end.
+        thread::sleep(Duration::from_millis(500));
+        seen.extend(events(&link));
+        assert!(!link.state().loading);
+        std::fs::remove_file(path).unwrap();
+        assert!(engine.shut_down(Duration::from_secs(3)));
+        (seen, id)
     }
 
     fn selected(state: &PlaybackState, kind: TrackKind) -> Option<i64> {
@@ -785,7 +997,7 @@ mod tests {
         link.set("pause", "yes");
     }
 
-    /// Runs without a surface, so mpv plays the audio and shows no video.
+    /// Checks playback commands with audio-only playback.
     #[test]
     #[ignore = "needs libmpv and scripts/make-test-media.sh"]
     fn commands_change_playback() {
@@ -805,7 +1017,7 @@ mod tests {
         assert_eq!(languages, [Some("eng"), Some("spa")]);
 
         assert_eq!(state.source, Some(id));
-        assert_eq!(link.take_events(), [PlayerEvent::Loaded { id }]);
+        assert_eq!(events(&link), [PlayerEvent::Loaded { id }]);
 
         link.set("pause", "yes");
         wait_for(&engine, "pause", |s| s.paused);
@@ -836,7 +1048,7 @@ mod tests {
         wait_for(&engine, "an error", |s| s.error.is_some());
         assert_eq!(link.state().error, Some(PlaybackError::Unreadable));
         let error = PlaybackError::Unreadable;
-        assert_eq!(link.take_events(), [PlayerEvent::Failed { id, error }]);
+        assert_eq!(events(&link), [PlayerEvent::Failed { id, error }]);
         let id = link
             .load(&Source::new("media/h264-1080p60.mkv").start(12.))
             .unwrap();
@@ -856,7 +1068,7 @@ mod tests {
         wait_for(&engine, "the end", |s| s.ended);
         thread::sleep(Duration::from_millis(500));
         assert_eq!(
-            link.take_events(),
+            events(&link),
             [PlayerEvent::Loaded { id }, PlayerEvent::Ended { id }]
         );
 
@@ -866,8 +1078,101 @@ mod tests {
         });
         thread::sleep(Duration::from_millis(500));
         assert_eq!(link.state().position, None);
-        assert_eq!(link.take_events(), []);
+        assert_eq!(events(&link), []);
 
+        assert!(engine.shut_down(Duration::from_secs(3)));
+    }
+
+    #[test]
+    #[ignore = "needs libmpv and scripts/make-test-media.sh"]
+    fn a_playlist_ends_once() {
+        let short = [("length".to_string(), "0.3".to_string())];
+        let video = "DIR/tracks-1080p60.mkv";
+        let missing = "DIR/does-not-exist.mkv";
+        // A playlist in the playlist, with a missing file in it.
+        let nested = std::env::temp_dir().join(format!("gpui-mpv-{}.m3u", std::process::id()));
+        std::fs::write(&nested, "/does-not-exist.mkv\n").unwrap();
+        let nested = nested.to_str().unwrap();
+        let unreadable = || PlaybackError::Unreadable;
+
+        // The number of entries that load, and why it fails.
+        let cases: [(&[&str], usize, Option<PlaybackError>); 5] = [
+            (&[video, video], 2, None),
+            (&[missing, video], 1, None),
+            (&[nested, video], 1, None),
+            (&[video, missing], 1, Some(unreadable())),
+            (&["#EXTM3U"], 0, Some(PlaybackError::NothingToPlay)),
+        ];
+        for (lines, loads, error) in cases {
+            for keep_open in ["yes", "no"] {
+                let settings = [&short[..], &[("keep-open".into(), keep_open.into())]].concat();
+                let (seen, id) = play_list(&settings, lines);
+                let mut expected = vec![PlayerEvent::Loaded { id }; loads];
+                expected.push(match error.clone() {
+                    Some(error) => PlayerEvent::Failed { id, error },
+                    None => PlayerEvent::Ended { id },
+                });
+                assert_eq!(seen, expected, "{lines:?}, keep-open {keep_open}");
+            }
+        }
+        std::fs::remove_file(nested).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs libmpv and scripts/make-test-media.sh"]
+    fn a_stuck_surface_leaves_no_sound() {
+        let engine = silent(&[]).unwrap();
+        let link = engine.link().clone();
+        link.surface_ready();
+        link.load(&"media/tracks-1080p60.mkv".into()).unwrap();
+        wait_for(&engine, "playback", |s| s.position > Some(0.));
+        let (finish, finished) = mpsc::channel();
+        engine.shut_down_after(finished);
+        let wait = |what, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait("it plays on", &|| {
+            let state = link.state();
+            state.source.is_none() && state.duration.is_none() && state.muted
+        });
+        assert!(*link.core.is_live.read().unwrap(), "the surface uses it");
+        finish.send(()).unwrap();
+        wait("never destroyed", &|| !*link.core.is_live.read().unwrap());
+    }
+
+    #[test]
+    #[ignore = "needs libmpv"]
+    fn a_forgotten_engine_stops() {
+        let engine = silent(&[]).unwrap();
+        let core = Arc::downgrade(&engine.link.core);
+        drop(engine);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while core.upgrade().is_some() {
+            assert!(Instant::now() < deadline, "it runs on");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_os = "windows"))]
+    #[ignore = "needs libmpv and scripts/make-test-media.sh"]
+    fn a_failed_surface_is_the_end() {
+        let engine = silent(&[]).unwrap();
+        let link = engine.link().clone();
+        link.surface_failed(&anyhow!("no luck"));
+        // As if the app hasn't heard of it yet.
+        link.load(&"media/tracks-1080p60.mkv".into()).unwrap();
+        let error = PlaybackError::Surface("no luck".into());
+        wait_for(&engine, "the error", |s| s.error.is_some());
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(link.state().error, Some(error.clone()));
+        assert!(!link.state().loading);
+        assert_eq!(link.crash(), Some(error.clone()));
+        assert_eq!(events(&link), [PlayerEvent::Crashed(error)]);
         assert!(engine.shut_down(Duration::from_secs(3)));
     }
 
@@ -877,29 +1182,21 @@ mod tests {
         let engine = silent(&[]).unwrap();
         let link = engine.link().clone();
         link.surface_ready();
-        // One that fails and one that loads, each replaced at any moment of it.
+        // Alternates a missing and a valid source, with a varying delay before each
+        // is replaced.
         for step in 0..120 {
             let first = ["media/does-not-exist.mkv", "media/tracks-1080p60.mkv"][step % 2];
             link.load(&first.into()).unwrap();
             thread::sleep(Duration::from_micros(step as u64 * 150));
             let last = link.load(&"media/h264-1080p60.mkv".into()).unwrap();
-            let mut events = Vec::new();
+            let mut seen = Vec::new();
             wait_for(&engine, "the last one", |s| {
-                events.extend(link.take_events());
+                seen.extend(events(&link));
                 s.source == Some(last) && s.position.is_some()
             });
             assert_eq!(link.state().tracks.len(), 2, "not its tracks");
-            events.extend(link.take_events());
-            events.retain(|event| {
-                let (PlayerEvent::Loaded { id }
-                | PlayerEvent::Ended { id }
-                | PlayerEvent::Failed { id, .. }) = event
-                else {
-                    panic!("{event:?}");
-                };
-                *id == last
-            });
-            assert_eq!(events, [PlayerEvent::Loaded { id: last }], "step {step}");
+            seen.extend(events(&link));
+            assert_eq!(seen, [PlayerEvent::Loaded { id: last }], "step {step}");
         }
         assert!(engine.shut_down(Duration::from_secs(3)));
     }
@@ -930,17 +1227,27 @@ mod tests {
             is("contrast", "20")(s) && is("audio-delay", "0.25")(s) && is("chapters", "0")(s)
         });
 
+        // The file's name, which `Debug` must not show.
+        link.add_subtitle("media/subtitle.srt".as_ref()).unwrap();
+        wait_for(&engine, "the subtitles", |s| {
+            s.tracks
+                .iter()
+                .any(|t| t.to_string().contains("subtitle.srt"))
+        });
+        let shown = format!("{:?}", link.state());
+        assert!(!shown.contains("subtitle.srt"), "{shown}");
+
         link.set("audio-delay", "-0.5");
         link.set("sub-scale", "2");
         wait_for(&engine, "a change during playback", |s| {
             is("audio-delay", "-0.5")(s) && is("sub-scale", "2")(s)
         });
-        link.take_events();
+        events(&link);
         link.set("contrast", "1000");
         link.add_subtitle("media/secret.srt".as_ref()).unwrap();
         let mut failed = Vec::new();
         wait_for(&engine, "both to be refused", |_| {
-            failed.extend(link.take_events());
+            failed.extend(events(&link));
             failed.len() == 2
         });
         for (event, expected) in failed.iter().zip(["set contrast", "sub-add"]) {
@@ -971,7 +1278,7 @@ mod tests {
         wait_for(&engine, "it to play anyway", |s| {
             s.source == Some(id) && s.position.is_some()
         });
-        assert_eq!(link.take_events(), [PlayerEvent::Loaded { id }]);
+        assert_eq!(events(&link), [PlayerEvent::Loaded { id }]);
 
         link.load(&"media/h264-1080p60.mkv".into()).unwrap();
         wait_for(
@@ -979,6 +1286,55 @@ mod tests {
             "the next source without the old one's settings",
             |s| is("contrast", "0")(s) && is("audio-delay", "0")(s) && is("sub-scale", "2")(s),
         );
+        assert!(engine.shut_down(Duration::from_secs(3)));
+    }
+
+    #[test]
+    #[ignore = "needs libmpv and scripts/make-test-media.sh"]
+    fn every_setting_works_at_every_moment() {
+        use crate::settings::*;
+        let all = [
+            AUDIO_DELAY.assign(0.1),
+            AUDIO_CHANNELS.assign(AudioChannels::Stereo),
+            MIXER_NAME.assign("test"),
+            SUBTITLE_DELAY.assign(0.1),
+            SUBTITLE_SCALE.assign(1.1),
+            SUBTITLE_POSITION.assign(90.),
+            SUBTITLE_VISIBLE.assign(false),
+            SUBTITLE_STYLE.assign(SubtitleStyle::Forced),
+            HWDEC.assign(HardwareDecoding::Off),
+            DEINTERLACE.assign(Deinterlace::Auto),
+            CROP_BARS.assign(0.5),
+            BRIGHTNESS.assign(5.),
+            CONTRAST.assign(5.),
+            REPEAT.assign(Repeat::Forever),
+            USER_AGENT.assign("test"),
+        ];
+        let engine = silent(&all).unwrap();
+        let link = engine.link().clone();
+        link.surface_ready();
+        link.watch("path");
+        let id = link.load(&"media/tracks-1080p60.mkv".into()).unwrap();
+        wait_for(&engine, "playback", |s| s.position > Some(0.));
+        for (name, value) in &all {
+            assert!(link.core.is_option(&CString::new(name.as_str()).unwrap()));
+            link.set(name, value);
+        }
+        let path = |s: &PlaybackState| s.watched.0.get("path").cloned().flatten();
+        wait_for(&engine, "the path", |s| path(s).is_some());
+        assert_eq!(events(&link), [PlayerEvent::Loaded { id }]);
+
+        // While the next one loads, from a server that doesn't answer, there is
+        // no value of any source.
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x.mkv", server.local_addr().unwrap());
+        let id = link.load(&url.into()).unwrap();
+        wait_for(&engine, "the next source", |s| s.source == Some(id));
+        for _ in 0..30 {
+            assert_eq!(path(&link.state()), None);
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(link.state().loading);
         assert!(engine.shut_down(Duration::from_secs(3)));
     }
 
@@ -1041,6 +1397,7 @@ mod tests {
         let source = Source::new(format!("{first}films/My%20Film.mkv?key=hush-hush"))
             .header("X-Token", r"a, b\,c; d%20=\e")
             .header("X-Second", "2")
+            .header("X-Short", "q7z")
             .header("Authorization", "Bearer do-not-tell");
         link.load(&source).unwrap();
         let request = requests.recv_timeout(timeout).unwrap();
@@ -1057,8 +1414,12 @@ mod tests {
         let request = requests.recv_timeout(timeout).unwrap();
         assert!(!request.contains("X-"), "{request}");
 
+        play_list(&[], &["/hidden-in-playlist.mkv"]);
+        link.load(&"media/tracks-1080p60.mkv".into()).unwrap();
+        wait_for(&engine, "a video", |s| s.position > Some(0.));
+
         let logged = LOG.0.lock().unwrap().join("\n");
-        assert!(logged.contains("mpv: cplayer: "), "mpv logged nothing");
+        assert!(logged.contains("mpv: ad: "), "mpv logged nothing");
         for secret in [
             "http://",
             "127.0.0.1",
@@ -1067,6 +1428,8 @@ mod tests {
             "hush",
             "do-not",
             "1080p60",
+            "q7z",
+            "hidden",
         ] {
             assert!(!logged.contains(secret), "{secret} in {logged}");
         }
