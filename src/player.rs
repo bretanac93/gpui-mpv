@@ -1,16 +1,15 @@
 use crate::{
-    Error, PlaybackState, PresentationStats, Result, Source, TrackKind,
+    Error, PlaybackError, PlaybackState, PresentationStats, Result, Source, Track, TrackKind,
     gpui::{
         AnyElement, App, AppContext as _, Context, Entity, EntityId, EventEmitter, IntoElement,
         Subscription, Task, Window,
     },
     mpv::engine::{Engine, Link},
-    settings::{Property, Setting, Value},
+    settings::{Number, Property, Setting, Value},
     surface::Surface,
 };
 use std::{sync::Arc, time::Duration};
 
-const REFRESH_INTERVAL: Duration = Duration::from_millis(100);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Plays one video at a time in a window. [`VideoView`](crate::VideoView) shows it.
@@ -59,7 +58,7 @@ pub enum PlayerEvent {
     /// Playback has reached the end. A good time to load the next video.
     Ended,
     /// Playback failed, for the same reason as in [`PlaybackState::error`].
-    Failed(String),
+    Failed(PlaybackError),
 }
 
 impl EventEmitter<PlayerEvent> for Player {}
@@ -94,6 +93,7 @@ impl Player {
             }
         };
         let window = window.window_handle().window_id();
+        let changes = link.clone();
         Ok(cx.new(|cx| Self {
             link,
             state: Arc::default(),
@@ -101,7 +101,7 @@ impl Player {
             playback: Some(Playback { engine, surface }),
             _refresh: cx.spawn(async move |this, cx| {
                 loop {
-                    cx.background_executor().timer(REFRESH_INTERVAL).await;
+                    changes.changed().await;
                     if this.update(cx, Self::refresh).is_err() {
                         break;
                     }
@@ -230,9 +230,22 @@ impl Player {
         self.link.set("mute", if muted { "yes" } else { "no" });
     }
 
-    /// Selects one of [`PlaybackState::tracks`], or none.
-    pub fn select_track(&self, kind: TrackKind, id: Option<i64>) {
-        self.link.select_track(kind, id);
+    /// Seeks to a part of the duration, from 0 to 1, for a seek bar. Does nothing
+    /// while the duration isn't known.
+    pub fn seek_to_progress(&self, progress: f64) {
+        if let Some(duration) = self.state.duration {
+            self.seek_to(progress.clamp(0., 1.) * duration);
+        }
+    }
+
+    /// Selects one of [`PlaybackState::tracks`] in place of the one of its kind.
+    pub fn select_track(&self, track: &Track) {
+        self.link.select_track(track.kind, Some(track.id));
+    }
+
+    /// Selects no track of a kind, as to turn subtitles off.
+    pub fn deselect_track(&self, kind: TrackKind) {
+        self.link.select_track(kind, None);
     }
 
     /// Changes one of mpv's [`settings`](crate::settings), for this source and
@@ -240,6 +253,18 @@ impl Player {
     pub fn set<T: Value>(&self, setting: Setting<T>, value: impl Into<T>) {
         let (name, value) = setting.assign(value);
         self.link.set(&name, &value);
+    }
+
+    /// Moves a setting up, or down if `by` is negative, such as for a key that
+    /// makes subtitles later. Stops at the ends of its range.
+    pub fn adjust<T: Number>(&self, setting: Setting<T>, by: impl Into<T>) {
+        let (name, by) = setting.assign(by);
+        self.link.change("add", &name, &by);
+    }
+
+    /// Turns a setting on if it is off, and off if it is on.
+    pub fn toggle(&self, setting: Setting<bool>) {
+        self.link.change("cycle", setting.name(), "up");
     }
 
     /// One of mpv's [`settings`](crate::settings) or properties.
@@ -279,6 +304,11 @@ impl Player {
         if let Some(playback) = &self.playback {
             playback.surface.reset_timing();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn surface(&self) -> &Surface {
+        &self.playback.as_ref().unwrap().surface
     }
 
     pub(crate) fn surface_element(&self, id: EntityId) -> Option<AnyElement> {

@@ -60,7 +60,10 @@ impl PlayerView {
         focus.focus(window, cx);
         cx.subscribe(&player, |_, player, event, cx| {
             if let PlayerEvent::Failed(_) = event {
-                eprintln!("{}", error_text(player.read(cx).state()));
+                eprintln!(
+                    "{}",
+                    error_text(player.read(cx).state()).unwrap_or_default()
+                );
             }
         })
         .detach();
@@ -88,14 +91,14 @@ impl PlayerView {
             Some(_) => tracks.skip_while(|track| !track.selected).nth(1),
             None => tracks.next(),
         };
-        player.select_track(kind, next.map(|track| track.id));
+        match next {
+            Some(track) => player.select_track(track),
+            None => player.deselect_track(kind),
+        }
     }
 
     fn delay_subtitles(&self, step: f64, cx: &App) {
-        let player = self.player.read(cx);
-        if let Some(delay) = player.get(SUBTITLE_DELAY) {
-            player.set(SUBTITLE_DELAY, delay + step);
-        }
+        self.player.read(cx).adjust(SUBTITLE_DELAY, step);
     }
 
     fn toggle_stats(&mut self, _: &ToggleStats, _: &mut Window, cx: &mut Context<Self>) {
@@ -116,9 +119,8 @@ impl PlayerView {
     }
 
     fn finish_drag(&mut self, cx: &mut Context<Self>) {
-        let player = self.player.read(cx);
-        if let (Some(fraction), Some(duration)) = (self.dragging.take(), player.state().duration) {
-            player.seek_to(fraction * duration);
+        if let Some(fraction) = self.dragging.take() {
+            self.player.read(cx).seek_to_progress(fraction);
             cx.notify();
         }
     }
@@ -287,9 +289,7 @@ impl PlayerView {
 impl Render for PlayerView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.player.read(cx).state();
-        // Asks for it before the first key press needs it.
-        self.player.read(cx).get(SUBTITLE_DELAY);
-        let error = state.error.is_some().then(|| {
+        let error = error_text(state).map(|text| {
             div()
                 .absolute()
                 .top_1_2()
@@ -297,7 +297,7 @@ impl Render for PlayerView {
                 .flex()
                 .justify_center()
                 .text_color(gpui::white())
-                .child(error_text(state))
+                .child(text)
         });
         div()
             .track_focus(&self.focus)
@@ -401,25 +401,18 @@ async fn stress_test(
 }
 
 /// Never includes the source, which can be a secret URL.
-fn error_text(state: &PlaybackState) -> String {
-    let error = state.error.as_deref().unwrap_or_default();
-    match state.position {
+fn error_text(state: &PlaybackState) -> Option<String> {
+    let error = state.error.as_ref()?;
+    Some(match state.position {
         Some(position) => format!("Playback failed at {}: {error}", format_time(position)),
         None => format!("Playback failed: {error}"),
-    }
+    })
 }
 
-/// Describes the selected track of a kind, such as `2 spa High tone`.
 fn selected(state: &PlaybackState, kind: TrackKind) -> String {
-    let Some(track) = state.selected_track(kind) else {
-        return "none".into();
-    };
-    let parts = [
-        Some(track.id.to_string()),
-        track.language.clone(),
-        track.title.clone(),
-    ];
-    parts.into_iter().flatten().collect::<Vec<_>>().join(" ")
+    state
+        .selected_track(kind)
+        .map_or_else(|| "none".into(), ToString::to_string)
 }
 
 fn text(value: &Option<String>) -> &str {

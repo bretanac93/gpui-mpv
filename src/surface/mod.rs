@@ -10,22 +10,32 @@
 //! - `stats` says how presentation is going.
 //! - `shut_down` stops rendering and frees mpv's render context.
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(test, not(target_os = "macos")))]
 mod placement;
 
+// Tests have no real window, so they get a stand-in. The real one still has to
+// compile.
+#[cfg(test)]
+mod fake;
+#[cfg(test)]
+pub use fake::Surface;
+
 #[cfg(target_os = "macos")]
+#[cfg_attr(test, allow(dead_code))]
 mod macos;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 pub use macos::Surface;
 
 #[cfg(target_os = "linux")]
+#[cfg_attr(test, allow(dead_code))]
 mod linux;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 pub use linux::Surface;
 
 #[cfg(target_os = "windows")]
+#[cfg_attr(test, allow(dead_code))]
 mod windows;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(test)))]
 pub use windows::Surface;
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]

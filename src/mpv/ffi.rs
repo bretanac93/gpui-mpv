@@ -20,6 +20,10 @@ pub const EVENT_FILE_LOADED: c_int = 8;
 pub const END_FILE_REASON_STOP: c_int = 2;
 pub const END_FILE_REASON_ERROR: c_int = 4;
 
+pub const ERROR_LOADING_FAILED: c_int = -13;
+pub const ERROR_NOTHING_TO_PLAY: c_int = -16;
+pub const ERROR_UNKNOWN_FORMAT: c_int = -17;
+
 pub const RENDER_PARAM_INVALID: c_int = 0;
 pub const RENDER_PARAM_API_TYPE: c_int = 1;
 pub const RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;

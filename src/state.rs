@@ -1,9 +1,10 @@
 //! What mpv says about playback, as plain values.
 
-use std::collections::BTreeMap;
+use crate::PlaybackError;
+use std::{collections::BTreeMap, fmt};
 
 /// What mpv last said about playback.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct PlaybackState {
     /// In seconds. After an error, the last position that was known.
@@ -13,6 +14,8 @@ pub struct PlaybackState {
     /// In seconds, how far the source has been read ahead without a gap.
     pub buffered_to: Option<f64>,
     pub paused: bool,
+    /// A source is on its way, and its duration and tracks are not known yet.
+    pub loading: bool,
     /// Playback has stopped to wait for the network.
     pub buffering: bool,
     /// Playback has reached the end. The last frame stays visible.
@@ -23,8 +26,8 @@ pub struct PlaybackState {
     /// 1 is the normal speed.
     pub speed: f64,
     pub tracks: Vec<Track>,
-    /// Why playback failed. Never contains the source.
-    pub error: Option<String>,
+    /// Why playback failed.
+    pub error: Option<PlaybackError>,
     pub diagnostics: Diagnostics,
     /// What `Player::get` was asked for, by mpv's names.
     pub(crate) watched: BTreeMap<String, Option<String>>,
@@ -33,7 +36,37 @@ pub struct PlaybackState {
     pub(crate) swapchain: Option<usize>,
 }
 
+impl Default for PlaybackState {
+    fn default() -> Self {
+        Self {
+            position: None,
+            duration: None,
+            buffered_to: None,
+            paused: false,
+            loading: false,
+            buffering: false,
+            ended: false,
+            volume: 100.,
+            muted: false,
+            speed: 1.,
+            tracks: Vec::new(),
+            error: None,
+            diagnostics: Diagnostics::default(),
+            watched: BTreeMap::new(),
+            #[cfg(target_os = "windows")]
+            swapchain: None,
+        }
+    }
+}
+
 impl PlaybackState {
+    /// The position as a part of the duration, from 0 to 1, for a seek bar.
+    /// `None` when either isn't known.
+    pub fn progress(&self) -> Option<f64> {
+        let duration = self.duration.filter(|&duration| duration > 0.)?;
+        Some((self.position? / duration).clamp(0., 1.))
+    }
+
     /// The picture is moving, or would be if it weren't waiting for the network.
     pub(crate) fn shows_motion(&self) -> bool {
         self.diagnostics.width.is_some() && !self.paused && !self.ended
@@ -58,6 +91,17 @@ pub struct Track {
     pub language: Option<String>,
     pub title: Option<String>,
     pub selected: bool,
+}
+
+/// Reads like `Commentary (eng)`, for a menu.
+impl fmt::Display for Track {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (&self.title, &self.language) {
+            (Some(title), Some(language)) => write!(f, "{title} ({language})"),
+            (Some(text), None) | (None, Some(text)) => f.write_str(text),
+            (None, None) => write!(f, "Track {}", self.id),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -112,4 +156,41 @@ pub struct PresentationStats {
     pub discarded: u64,
     /// The longest time on screen between two new frames.
     pub longest_shown_gap: std::time::Duration,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_needs_a_position_and_a_duration() {
+        let state = |position, duration| PlaybackState {
+            position,
+            duration,
+            ..Default::default()
+        };
+        assert_eq!(state(Some(5.), Some(20.)).progress(), Some(0.25));
+        assert_eq!(state(Some(21.), Some(20.)).progress(), Some(1.));
+        assert_eq!(state(Some(5.), Some(0.)).progress(), None);
+        assert_eq!(state(Some(5.), None).progress(), None);
+        assert_eq!(state(None, Some(20.)).progress(), None);
+    }
+
+    #[test]
+    fn tracks_have_a_readable_name() {
+        let name = |title: Option<&str>, language: Option<&str>| {
+            Track {
+                id: 3,
+                kind: TrackKind::Audio,
+                language: language.map(Into::into),
+                title: title.map(Into::into),
+                selected: false,
+            }
+            .to_string()
+        };
+        assert_eq!(name(Some("Commentary"), Some("eng")), "Commentary (eng)");
+        assert_eq!(name(Some("Commentary"), None), "Commentary");
+        assert_eq!(name(None, Some("eng")), "eng");
+        assert_eq!(name(None, None), "Track 3");
+    }
 }

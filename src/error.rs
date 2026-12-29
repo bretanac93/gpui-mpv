@@ -36,3 +36,26 @@ impl From<anyhow::Error> for Error {
         error.downcast().unwrap_or_else(Self::Other)
     }
 }
+
+/// Why a source could not be played, or stopped playing.
+///
+/// Never contains the source.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum PlaybackError {
+    /// It doesn't exist, may not be read, or its server didn't give it.
+    #[error("it could not be opened")]
+    Unreadable,
+    /// It is not a video or audio file that mpv knows.
+    #[error("its format is not known")]
+    UnknownFormat,
+    /// It has no video or audio that can be played.
+    #[error("it has nothing to play")]
+    NothingToPlay,
+    /// The window's video surface failed, so there won't be video at all.
+    #[error("the video surface failed: {0}")]
+    Surface(String),
+    /// Another reason, in mpv's words.
+    #[error("{0}")]
+    Other(String),
+}

@@ -731,6 +731,7 @@ fn render(
 
         if resized && hidden {
             shared.showing.store(false, Ordering::Relaxed);
+            link.surface_changed();
             video.surface.attach(None, 0, 0);
             video.surface.commit();
             video.connection.flush().ok();
@@ -758,7 +759,9 @@ fn render(
         // Applies to the commit that the swap makes.
         video.presentation.feedback(&video.surface, &handle, is_new);
         gl.egl.swap_buffers(gl.display, gl.surface)?;
-        shared.showing.store(true, Ordering::Relaxed);
+        if !shared.showing.swap(true, Ordering::Relaxed) {
+            link.surface_changed();
+        }
         if is_new {
             mpv.report_swap();
         }
@@ -770,4 +773,29 @@ fn render(
     drop(renderer);
     log::debug!("{:?}", shared.timing.lock().unwrap().stats);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{bounds, point, px, size};
+
+    #[test]
+    fn the_video_covers_every_pixel_it_touches() {
+        let area = bounds(point(px(10.4), px(20.)), size(px(99.8), px(50.5)));
+        let geometry = Geometry::new(area, 1.5);
+        assert_eq!(geometry.position, (10, 20));
+        assert_eq!(geometry.size, (101, 51));
+        assert_eq!(geometry.buffer, (152, 77));
+        assert!(!geometry.is_hidden());
+    }
+
+    #[test]
+    fn leftovers_of_a_layout_are_hidden() {
+        let area = |width, height| bounds(point(px(0.), px(0.)), size(px(width), px(height)));
+        assert!(Geometry::new(area(100., 0.), 1.).is_hidden());
+        assert!(Geometry::new(area(2., 100.), 1.).is_hidden());
+        assert!(!Geometry::new(area(3., 3.), 1.).is_hidden());
+        assert!(Geometry::HIDDEN.is_hidden());
+    }
 }

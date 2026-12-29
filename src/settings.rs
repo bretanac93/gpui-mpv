@@ -31,6 +31,9 @@ use std::{borrow::Cow, marker::PhantomData};
 ///
 /// The type is what the caller says it is. If mpv refuses a value, as when it
 /// is out of range, the setting stays as it was and a warning is logged.
+///
+/// See [`Player::set`](crate::Player::set), [`get`](crate::Player::get),
+/// [`adjust`](crate::Player::adjust) and [`toggle`](crate::Player::toggle).
 #[derive(Clone, Debug)]
 pub struct Setting<T> {
     name: Cow<'static, str>,
@@ -97,8 +100,13 @@ pub trait Value: Sized {
     fn from_mpv(text: &str) -> Option<Self>;
 }
 
+/// A [`Value`] that can go up and down, with [`Player::adjust`](crate::Player::adjust).
+pub trait Number: Value {}
+
 macro_rules! number {
     ($($number:ty)*) => {$(
+        impl Number for $number {}
+
         impl Value for $number {
             fn to_mpv(&self) -> String {
                 self.to_string()

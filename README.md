@@ -32,8 +32,8 @@ VideoView::new(&self.player).child(my_controls)
 - `player.read(cx).state()` has the position, duration, how much is buffered, the
   tracks and errors. Views that read it stay up to date by themselves.
 - The display stays on while a video plays.
-- `player.set(AUDIO_DELAY, 0.2)` changes any of mpv's options, and `player.get`
-  reads them. The [`settings`](src/settings.rs) have types, and you can declare
+- `player.set(AUDIO_DELAY, 0.2)` changes any of mpv's options, `adjust` moves one
+  up or down, `toggle` flips one, and `get` reads one. The [`settings`](src/settings.rs) have types, and you can declare
   more.
 - `load` also takes a `Source`, which has a start position, HTTP headers and
   settings for that video only. If a server redirects, the next one gets the
@@ -53,6 +53,7 @@ What to look out for:
 - Call `occlude()` on controls, or on macOS the video takes the mouse.
 - On Windows, a scrolling parent doesn't crop the video.
 
+[`examples/minimal.rs`](examples/minimal.rs) is the least that you need, and
 [`examples/player.rs`](examples/player.rs) is a complete player.
 
 ### With GPUI Kit

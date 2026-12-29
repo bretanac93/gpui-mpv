@@ -19,6 +19,7 @@ ctrlc = { version = "3", features = ["termination"] }
 gpui = "0.3.0"
 
 [target.'cfg(not(target_os = "windows"))'.dev-dependencies]
+gpui = { version = "0.3.0", features = ["test-support"] }
 # `runtime_shaders` avoids needing Xcode's separately installed Metal toolchain.
 gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
 
@@ -33,6 +34,7 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
+gpui_fast = { package = "gpui-fast", version = "0.1.25", features = ["test-support"] }
 gpui_platform_fast = { package = "gpui-fast-platform", version = "0.1.25" }
 
 [target.'cfg(target_os = "macos")'.dependencies]

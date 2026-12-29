@@ -8,17 +8,21 @@ use super::{
     log::Filter,
 };
 use crate::{
-    Diagnostics, PlaybackState, PlayerEvent, Source, Track, TrackKind, settings::HARDWARE_DECODERS,
+    Diagnostics, PlaybackError, PlaybackState, PlayerEvent, Source, Track, TrackKind,
+    settings::HARDWARE_DECODERS,
 };
 use anyhow::{Context as _, Result, bail};
 use std::{
     collections::BTreeSet,
-    ffi::{CStr, CString, NulError},
+    ffi::{CStr, CString, NulError, c_int},
+    future::poll_fn,
     str::FromStr,
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
+    task::{Poll, Waker},
     thread,
     time::{Duration, Instant},
 };
@@ -127,6 +131,18 @@ pub struct Link {
 struct Shared {
     state: Mutex<Arc<PlaybackState>>,
     events: Mutex<Vec<PlayerEvent>>,
+    changed: AtomicBool,
+    /// The task that waits for `changed`.
+    waker: Mutex<Option<Waker>>,
+}
+
+impl Shared {
+    fn wake_ui(&self) {
+        self.changed.store(true, Ordering::Release);
+        if let Some(waker) = self.waker.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
 }
 
 impl Link {
@@ -137,6 +153,26 @@ impl Link {
 
     pub fn state(&self) -> Arc<PlaybackState> {
         self.shared.state.lock().unwrap().clone()
+    }
+
+    /// Waits until the state, the events or the surface have changed since the
+    /// last time. For one task only.
+    pub fn changed(&self) -> impl Future<Output = ()> + use<> {
+        let shared = self.shared.clone();
+        poll_fn(move |cx| {
+            // Before the check, or a change in between would wake nobody.
+            *shared.waker.lock().unwrap() = Some(cx.waker().clone());
+            match shared.changed.swap(false, Ordering::Acquire) {
+                true => Poll::Ready(()),
+                false => Poll::Pending,
+            }
+        })
+    }
+
+    /// For what the surface says about itself, which is not part of the state.
+    #[cfg(target_os = "linux")]
+    pub fn surface_changed(&self) {
+        self.shared.wake_ui();
     }
 
     /// The events since the last call. Read the state after this, and it is
@@ -188,7 +224,12 @@ impl Link {
     }
 
     pub fn set(&self, property: &str, value: &str) {
-        if self.command(&["set", property, value]).is_err() {
+        self.change("set", property, value);
+    }
+
+    /// Runs `set`, `add` or `cycle`.
+    pub fn change(&self, command: &str, property: &str, value: &str) {
+        if self.command(&[command, property, value]).is_err() {
             log::warn!("the value for {property:?} contains a NUL byte");
         }
     }
@@ -277,6 +318,7 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
     let mut waiting = None;
     // mpv takes subtitles only for a source that has loaded.
     let mut loaded = false;
+    let mut loading = false;
     let mut subtitles = Vec::new();
     let mut watched = BTreeSet::new();
     let mut filter = Filter::default();
@@ -291,6 +333,7 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                 ended = false;
                 tracks = TrackList::default();
                 loaded = true;
+                loading = false;
                 events.push(PlayerEvent::Loaded);
             }
             ffi::EVENT_END_FILE => {
@@ -304,7 +347,8 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                     next_state = Instant::now();
                 }
                 if end.reason == ffi::END_FILE_REASON_ERROR {
-                    error = core.api.check(end.error).err().map(|e| e.to_string());
+                    loading = false;
+                    error = core.playback_error(end.error);
                     events.extend(error.clone().map(PlayerEvent::Failed));
                 }
             }
@@ -342,7 +386,10 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                     let args: Vec<_> = args.iter().map(CString::as_c_str).collect();
                     if let Err(e) = core.command(&args) {
                         // No other arguments, as one can hold a secret URL.
-                        let names = if args.first() == Some(&c"set") { 2 } else { 1 };
+                        let changes = args
+                            .first()
+                            .is_some_and(|name| [c"set", c"add", c"cycle"].contains(name));
+                        let names = if changes { 2 } else { 1 };
                         log::warn!("mpv refused {:?}: {e}", &args[..names.min(args.len())]);
                     }
                 }
@@ -354,11 +401,13 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                     secrets.iter().for_each(|secret| filter.add(secret));
                     waiting = Some((address, options));
                     loaded = false;
+                    loading = true;
                     subtitles.clear();
                 }
                 Request::Stop => {
                     waiting = None;
                     loaded = false;
+                    loading = false;
                     subtitles.clear();
                     error = None;
                     position = None;
@@ -374,6 +423,8 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                 Request::SurfaceReady => surface_ready = true,
                 #[cfg(not(target_os = "windows"))]
                 Request::SurfaceFailed(e) => {
+                    let e = PlaybackError::Surface(e);
+                    loading = false;
                     error = Some(e.clone());
                     events.push(PlayerEvent::Failed(e));
                 }
@@ -384,7 +435,8 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                 error = core
                     .command(&[c"loadfile", &address, c"replace", c"-1", &options])
                     .err()
-                    .map(|e| e.to_string());
+                    .map(|e| PlaybackError::Other(e.to_string()));
+                loading = error.is_none();
                 events.extend(error.clone().map(PlayerEvent::Failed));
             }
         }
@@ -402,6 +454,7 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                 duration: core.parsed(c"duration"),
                 buffered_to: core.parsed(c"demuxer-cache-time"),
                 paused: core.flag(c"pause"),
+                loading,
                 buffering: core.flag(c"paused-for-cache"),
                 ended: core.flag(c"eof-reached"),
                 volume: core.parsed(c"volume").unwrap_or(100.),
@@ -432,11 +485,15 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                 events.push(PlayerEvent::Ended);
             }
             let mut state = shared.state.lock().unwrap();
-            if **state != current {
+            let changed = **state != current;
+            if changed {
                 *state = Arc::new(current);
             }
             drop(state);
-            shared.events.lock().unwrap().append(&mut events);
+            if changed || !events.is_empty() {
+                shared.events.lock().unwrap().append(&mut events);
+                shared.wake_ui();
+            }
         }
     }
 }
@@ -498,6 +555,16 @@ impl Core {
         self.api
             .check(status)
             .with_context(|| format!("libmpv rejected a value for the option {name}"))
+    }
+
+    fn playback_error(&self, status: c_int) -> Option<PlaybackError> {
+        let error = self.api.check(status).err()?;
+        Some(match status {
+            ffi::ERROR_LOADING_FAILED => PlaybackError::Unreadable,
+            ffi::ERROR_UNKNOWN_FORMAT => PlaybackError::UnknownFormat,
+            ffi::ERROR_NOTHING_TO_PLAY => PlaybackError::NothingToPlay,
+            _ => PlaybackError::Other(error.to_string()),
+        })
     }
 
     fn command(&self, args: &[&CStr]) -> Result<()> {
@@ -651,12 +718,11 @@ mod tests {
 
         link.load(&"media/does-not-exist.mkv".into()).unwrap();
         wait_for(&engine, "an error", |s| s.error.is_some());
-        let error = link.state().error.clone().unwrap();
-        assert!(
-            !error.contains("does-not-exist"),
-            "the error names the source"
+        assert_eq!(link.state().error, Some(PlaybackError::Unreadable));
+        assert_eq!(
+            link.take_events(),
+            [PlayerEvent::Failed(PlaybackError::Unreadable)]
         );
-        assert_eq!(link.take_events(), [PlayerEvent::Failed(error)]);
         link.load(&Source::new("media/h264-1080p60.mkv").start(12.))
             .unwrap();
         link.add_subtitle("media/subtitle.srt").unwrap();

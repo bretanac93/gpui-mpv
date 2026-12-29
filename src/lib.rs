@@ -52,9 +52,11 @@ pub mod settings;
 mod source;
 mod state;
 mod surface;
+#[cfg(test)]
+mod tests;
 mod view;
 
-pub use error::{Error, Result};
+pub use error::{Error, PlaybackError, Result};
 pub use player::{Player, PlayerEvent, PlayerOptions};
 pub use source::Source;
 pub use state::{Diagnostics, PlaybackState, PresentationStats, Track, TrackKind};
