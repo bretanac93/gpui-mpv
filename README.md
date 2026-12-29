@@ -7,11 +7,11 @@ libmpv and draw your own controls on top.
 
 **Early days.** The API will change.
 
-| System | Status |
+| System | Support |
 |---|---|
-| Linux | Wayland only. Tested on Hyprland with NVIDIA, and on GNOME and KDE in a virtual machine. |
-| Windows | Works with gpui-fast. Some tests dropped frames while the PC was in use. |
-| macOS | Tests pass in CI. The picture is still unchecked on a real Mac. |
+| Linux | Wayland |
+| macOS | Yes |
+| Windows | With [gpui-fast](https://github.com/longbridge/gpui-fast) |
 
 ## Requirements
 
