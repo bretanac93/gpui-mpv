@@ -496,6 +496,7 @@ impl Surface {
     pub fn reset_timing(&self) {
         let mut timing = self.renderer.timing.lock().unwrap();
         timing.stats.longest_gap = Duration::ZERO;
+        timing.stats.longest_gap_frame = 0;
         timing.stats.slowest_frame = Duration::ZERO;
         timing.last_frame = None;
     }

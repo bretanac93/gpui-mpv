@@ -223,6 +223,8 @@ delegate_noop!(Events: ignore WpPresentation);
 struct Video {
     connection: Connection,
     queue: EventQueue<Events>,
+    /// gpui's.
+    window: WlSurface,
     surface: WlSurface,
     subsurface: WlSubsurface,
     viewport: WpViewport,
@@ -270,6 +272,7 @@ impl Video {
         Ok(Self {
             connection,
             queue,
+            window: parent,
             surface,
             subsurface,
             viewport,
@@ -602,7 +605,8 @@ impl Surface {
 
         let awake = video.idle.clone().map(|manager| Awake {
             manager,
-            surface: video.surface.clone(),
+            // KDE takes no notice of a subsurface.
+            surface: video.window.clone(),
             queue: video.queue.handle(),
             connection: video.connection.clone(),
             inhibitor: None,
@@ -653,6 +657,7 @@ impl Surface {
     pub fn reset_timing(&self) {
         let mut timing = self.shared.timing.lock().unwrap();
         timing.stats.longest_gap = Duration::ZERO;
+        timing.stats.longest_gap_frame = 0;
         timing.stats.longest_shown_gap = Duration::ZERO;
         timing.stats.slowest_frame = Duration::ZERO;
         timing.last_drawn = None;
@@ -661,7 +666,7 @@ impl Surface {
 
     /// Reports whether the render thread finished within `timeout`.
     pub fn shut_down(mut self, timeout: Duration) -> bool {
-        // Before the video surface goes, which it belongs to.
+        // Before the window goes, which it belongs to.
         self.keep_awake(false);
         self.shared.request(|requests| requests.stop = true);
         self.finished.recv_timeout(timeout).is_ok()
