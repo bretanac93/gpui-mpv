@@ -4,17 +4,20 @@
 //! mpv draws and presents by itself. This only hands its swapchain to the
 //! visual and passes the size on.
 
-use super::Stats;
-use crate::player::Link;
+use super::placement::{Owner, Placed, follow};
+use crate::{PresentationStats, mpv::engine::Link};
 use anyhow::{Result, anyhow};
-use gpui::{App, Bounds, IntoElement, Pixels, Styled, Window, WindowCompositionSurface, canvas};
+use gpui::{App, Bounds, EntityId, IntoElement, Pixels, Window, WindowCompositionSurface};
 use std::{any::Any, cell::Cell, rc::Rc, time::Duration};
 use windows::{
     Win32::Graphics::DirectComposition::IDCompositionVisual,
     core::{IUnknown, Interface},
 };
 
-pub struct Surface(Rc<Inner>);
+pub struct Surface {
+    inner: Rc<Inner>,
+    owner: Owner,
+}
 
 struct Inner {
     surface: WindowCompositionSurface,
@@ -38,43 +41,56 @@ impl Surface {
             move |visual| set_content(visual, attached.get())
         }))?;
         link.surface_ready();
-        Ok(Self(Rc::new(Inner {
-            surface,
-            link,
-            size: Cell::default(),
-            attached,
-        })))
+        Ok(Self {
+            inner: Rc::new(Inner {
+                surface,
+                link,
+                size: Cell::default(),
+                attached,
+            }),
+            owner: Owner::default(),
+        })
     }
 
-    pub fn element(&self) -> impl IntoElement + use<> {
-        let inner = self.0.clone();
-        canvas(
-            move |bounds, window, _| {
-                if let Err(error) = inner.place(bounds, window.scale_factor()) {
-                    log::error!("the video could not be placed: {error:#}");
-                }
-            },
-            |_, (), _, _| {},
-        )
-        .absolute()
-        .size_full()
+    pub fn element(&self, id: EntityId) -> impl IntoElement + use<> {
+        follow(id, &self.owner, self.inner.clone())
+    }
+
+    /// The visual is above whatever gpui paints there.
+    pub fn shows_through_window(&self) -> bool {
+        false
     }
 
     /// mpv presents by itself, so nothing is counted here.
-    pub fn stats(&self) -> Stats {
-        Stats::default()
+    pub fn stats(&self) -> PresentationStats {
+        PresentationStats::default()
     }
 
     pub fn reset_timing(&self) {}
 
     /// Lets go of the swapchain, so that mpv can destroy it.
     pub fn shut_down(self, _: Duration) -> bool {
-        self.0.show(None).is_ok()
+        self.inner.show(None).is_ok()
+    }
+}
+
+impl Placed for Inner {
+    fn place(&self, bounds: Bounds<Pixels>, window: &Window) {
+        if let Err(error) = self.try_place(bounds, window.scale_factor()) {
+            log::error!("the video could not be placed: {error:#}");
+        }
+    }
+
+    fn hide(&self) {
+        // The next `place` attaches the swapchain again.
+        if let Err(error) = self.show(None) {
+            log::error!("the video could not be hidden: {error:#}");
+        }
     }
 }
 
 impl Inner {
-    fn place(&self, bounds: Bounds<Pixels>, scale: f32) -> Result<()> {
+    fn try_place(&self, bounds: Bounds<Pixels>, scale: f32) -> Result<()> {
         let bounds = bounds.to_device_pixels(scale);
         self.surface.platform_surface()?.set_bounds(bounds)?;
         let size = (bounds.size.width.0, bounds.size.height.0);

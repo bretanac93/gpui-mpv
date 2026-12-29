@@ -10,7 +10,7 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Task, WeakEntity, Window, WindowBounds,
     WindowOptions, actions, canvas, div, prelude::*, px, relative, rgba, size,
 };
-use gpui_mpv::{State, Stats, TrackKind, Video, above_video, window_background};
+use gpui_mpv::{PlaybackState, Player, PlayerEvent, PresentationStats, TrackKind, VideoView};
 use std::{
     cell::Cell,
     process::ExitCode,
@@ -38,7 +38,7 @@ const SEEK_STEP: f64 = 10.;
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 struct PlayerView {
-    video: Entity<Video>,
+    player: Entity<Player>,
     focus: FocusHandle,
     show_stats: bool,
     /// Where the seek bar was last laid out.
@@ -49,18 +49,12 @@ struct PlayerView {
 }
 
 impl PlayerView {
-    fn new(video: Entity<Video>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(player: Entity<Player>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        // Prints a failure once. The view itself needs no observer to stay fresh.
-        let mut printed = None;
-        cx.observe(&video, move |_, video, cx| {
-            let state = video.read(cx).state();
-            if state.error != printed {
-                printed = state.error.clone();
-                if printed.is_some() {
-                    eprintln!("{}", error_text(state));
-                }
+        cx.subscribe(&player, |_, player, event, cx| {
+            if let PlayerEvent::Failed(_) = event {
+                eprintln!("{}", error_text(player.read(cx).state()));
             }
         })
         .detach();
@@ -70,7 +64,7 @@ impl PlayerView {
             })
         });
         Self {
-            video,
+            player,
             focus,
             show_stats: false,
             seek_bar: Rc::default(),
@@ -81,26 +75,27 @@ impl PlayerView {
 
     /// Selects the track after the selected one, and none after the last.
     fn next_track(&self, kind: TrackKind, cx: &App) {
-        let video = self.video.read(cx);
-        let mut tracks = video.state().tracks.iter().filter(|t| t.kind == kind);
-        let next = match tracks.clone().any(|track| track.selected) {
-            true => tracks.skip_while(|track| !track.selected).nth(1),
-            false => tracks.next(),
+        let player = self.player.read(cx);
+        let state = player.state();
+        let mut tracks = state.tracks_of(kind);
+        let next = match state.selected_track(kind) {
+            Some(_) => tracks.skip_while(|track| !track.selected).nth(1),
+            None => tracks.next(),
         };
-        video.select_track(kind, next.map(|track| track.id));
+        player.select_track(kind, next.map(|track| track.id));
     }
 
     fn toggle_stats(&mut self, _: &ToggleStats, _: &mut Window, cx: &mut Context<Self>) {
         self.show_stats = !self.show_stats;
         if self.show_stats {
-            self.video.read(cx).reset_timing();
+            self.player.read(cx).reset_presentation_timing();
         }
         cx.notify();
     }
 
     fn drag_to(&mut self, x: Pixels, cx: &mut Context<Self>) {
         let bar = self.seek_bar.get();
-        if bar.size.width > px(0.) && self.video.read(cx).state().duration.is_some() {
+        if bar.size.width > px(0.) && self.player.read(cx).state().duration.is_some() {
             let fraction = (x - bar.left()) / bar.size.width;
             self.dragging = Some(f64::from(fraction).clamp(0., 1.));
             cx.notify();
@@ -108,15 +103,15 @@ impl PlayerView {
     }
 
     fn finish_drag(&mut self, cx: &mut Context<Self>) {
-        let video = self.video.read(cx);
-        if let (Some(fraction), Some(duration)) = (self.dragging.take(), video.state().duration) {
-            video.seek_to(fraction * duration);
+        let player = self.player.read(cx);
+        if let (Some(fraction), Some(duration)) = (self.dragging.take(), player.state().duration) {
+            player.seek_to(fraction * duration);
             cx.notify();
         }
     }
 
     fn render_controls(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let state = self.video.read(cx).state();
+        let state = self.player.read(cx).state();
         let paused = state.paused;
         let duration = state.duration.unwrap_or(0.);
         let position = match self.dragging {
@@ -149,7 +144,7 @@ impl PlayerView {
                     .bg(rgba(0xffffff22))
                     .hover(|style| style.bg(rgba(0xffffff44)))
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| this.video.read(cx).toggle_pause()))
+                    .on_click(cx.listener(|this, _, _, cx| this.player.read(cx).toggle_pause()))
                     .child(if paused { "Play" } else { "Pause" }),
             )
             .child(format_time(position))
@@ -224,9 +219,9 @@ impl PlayerView {
     }
 
     fn render_stats(&self, cx: &App) -> impl IntoElement + use<> {
-        let state = self.video.read(cx).state();
+        let state = self.player.read(cx).state();
         let mpv = &state.diagnostics;
-        let surface = self.video.read(cx).stats();
+        let surface = self.player.read(cx).presentation_stats();
         div()
             .absolute()
             .top(px(24.))
@@ -237,12 +232,15 @@ impl PlayerView {
             .text_color(gpui::white())
             .text_sm()
             .children([
-                mpv.mpv_version.clone(),
+                text(&mpv.mpv_version).to_string(),
                 format!(
                     "video: {} {}x{} at {} fps",
-                    mpv.codec, mpv.width, mpv.height, mpv.fps
+                    text(&mpv.codec),
+                    mpv.width.unwrap_or(0),
+                    mpv.height.unwrap_or(0),
+                    mpv.fps.unwrap_or(0.)
                 ),
-                format!("hwdec-current: {}", mpv.hwdec),
+                format!("hwdec-current: {}", text(&mpv.hwdec)),
                 format!(
                     "mpv dropped: {} vo, {} decoder",
                     mpv.vo_drops, mpv.decoder_drops
@@ -271,8 +269,7 @@ impl PlayerView {
 
 impl Render for PlayerView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let video = self.video.read(cx);
-        let state = video.state();
+        let state = self.player.read(cx).state();
         let error = state.error.is_some().then(|| {
             div()
                 .absolute()
@@ -283,17 +280,16 @@ impl Render for PlayerView {
                 .text_color(gpui::white())
                 .child(error_text(state))
         });
-        let video = video.element();
         div()
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &TogglePause, _, cx| {
-                this.video.read(cx).toggle_pause();
+                this.player.read(cx).toggle_pause();
             }))
             .on_action(cx.listener(|this, _: &SeekBack, _, cx| {
-                this.video.read(cx).seek_by(-SEEK_STEP);
+                this.player.read(cx).seek_by(-SEEK_STEP);
             }))
             .on_action(cx.listener(|this, _: &SeekForward, _, cx| {
-                this.video.read(cx).seek_by(SEEK_STEP);
+                this.player.read(cx).seek_by(SEEK_STEP);
             }))
             .on_action(cx.listener(|this, _: &NextSubtitle, _, cx| {
                 this.next_track(TrackKind::Subtitle, cx);
@@ -305,11 +301,12 @@ impl Render for PlayerView {
             .on_action(|_: &ToggleFullscreen, window, _| window.toggle_fullscreen())
             .on_action(|_: &Quit, _, cx| cx.quit())
             .size_full()
-            .relative()
-            .child(video)
-            .children(error.map(above_video))
-            .children(self.show_stats.then(|| above_video(self.render_stats(cx))))
-            .child(above_video(self.render_controls(cx)))
+            .child(
+                VideoView::new(&self.player)
+                    .children(error)
+                    .children(self.show_stats.then(|| self.render_stats(cx)))
+                    .child(self.render_controls(cx)),
+            )
     }
 }
 
@@ -323,35 +320,37 @@ async fn stress_test(
         |cx: &AsyncWindowContext, ms| cx.background_executor().timer(Duration::from_millis(ms));
     let start = |view: &WeakEntity<PlayerView>, cx: &mut AsyncWindowContext| {
         view.update(cx, |view, cx| {
-            let video = view.video.read(cx);
-            video.reset_timing();
-            video.stats()
+            let player = view.player.read(cx);
+            player.reset_presentation_timing();
+            player.presentation_stats()
         })
     };
-    let report =
-        |view: &WeakEntity<PlayerView>, cx: &mut AsyncWindowContext, name, before: Stats| {
-            view.update_in(cx, |view, window, cx| {
-                let after = view.video.read(cx).stats();
-                eprintln!(
-                    "{name}: {} drawn, {} skipped, longest gap {} ms, slowest frame {} ms, \
+    let report = |view: &WeakEntity<PlayerView>,
+                  cx: &mut AsyncWindowContext,
+                  name,
+                  before: PresentationStats| {
+        view.update_in(cx, |view, window, cx| {
+            let after = view.player.read(cx).presentation_stats();
+            eprintln!(
+                "{name}: {} drawn, {} skipped, longest gap {} ms, slowest frame {} ms, \
                  {} shown, {} discarded, longest gap on screen {} ms, window {} by {}, {}",
-                    after.drawn - before.drawn,
-                    after.skipped - before.skipped,
-                    after.longest_gap.as_millis(),
-                    after.slowest_frame.as_millis(),
-                    after.shown - before.shown,
-                    after.discarded - before.discarded,
-                    after.longest_shown_gap.as_millis(),
-                    window.bounds().size.width,
-                    window.bounds().size.height,
-                    if window.is_window_active() {
-                        "focused"
-                    } else {
-                        "unfocused"
-                    },
-                );
-            })
-        };
+                after.drawn - before.drawn,
+                after.skipped - before.skipped,
+                after.longest_gap.as_millis(),
+                after.slowest_frame.as_millis(),
+                after.shown - before.shown,
+                after.discarded - before.discarded,
+                after.longest_shown_gap.as_millis(),
+                window.bounds().size.width,
+                window.bounds().size.height,
+                if window.is_window_active() {
+                    "focused"
+                } else {
+                    "unfocused"
+                },
+            );
+        })
+    };
 
     // On Wayland only the compositor can really resize a window, so there a
     // script does it, starting when it reads the line below.
@@ -377,7 +376,7 @@ async fn stress_test(
 }
 
 /// Never includes the source, which can be a secret URL.
-fn error_text(state: &State) -> String {
+fn error_text(state: &PlaybackState) -> String {
     let error = state.error.as_deref().unwrap_or_default();
     match state.position {
         Some(position) => format!("Playback failed at {}: {error}", format_time(position)),
@@ -386,9 +385,8 @@ fn error_text(state: &State) -> String {
 }
 
 /// Describes the selected track of a kind, such as `2 spa High tone`.
-fn selected(state: &State, kind: TrackKind) -> String {
-    let mut tracks = state.tracks.iter();
-    let Some(track) = tracks.find(|track| track.kind == kind && track.selected) else {
+fn selected(state: &PlaybackState, kind: TrackKind) -> String {
+    let Some(track) = state.selected_track(kind) else {
         return "none".into();
     };
     let parts = [
@@ -397,6 +395,10 @@ fn selected(state: &State, kind: TrackKind) -> String {
         track.title.clone(),
     ];
     parts.into_iter().flatten().collect::<Vec<_>>().join(" ")
+}
+
+fn text(value: &Option<String>) -> &str {
+    value.as_deref().unwrap_or_default()
 }
 
 /// `m:ss`, or `h:mm:ss` from one hour.
@@ -462,18 +464,17 @@ fn main() -> ExitCode {
             // Video plays on while the window is unfocused, and so must the
             // controls over it.
             inactive_frame_interval: None,
-            window_background: window_background(),
             ..Default::default()
         };
         let opened = cx.open_window(options, move |window, cx| {
-            let video = Video::open(window, cx).and_then(|video| {
-                video.read(cx).load(&source)?;
-                Ok(video)
+            let player = Player::open(window, cx).and_then(|player| {
+                player.read(cx).load(&source)?;
+                Ok(player)
             });
-            match video {
-                Ok(video) => cx.new(|cx| PlayerView::new(video, window, cx)),
+            match player {
+                Ok(player) => cx.new(|cx| PlayerView::new(player, window, cx)),
                 Err(error) => {
-                    eprintln!("error: {error:#}");
+                    eprintln!("error: {error}");
                     std::process::exit(1);
                 }
             }

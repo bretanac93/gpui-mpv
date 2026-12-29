@@ -12,13 +12,15 @@
 // Apple deprecated OpenGL. It is the only render API mpv has on macOS.
 #![allow(deprecated)]
 
-use super::Stats;
 use crate::{
-    ffi::{self, OpenGlFbo, OpenGlInitParams, RenderContext, RenderParam},
-    player::{Core, Link},
+    PresentationStats,
+    mpv::{
+        engine::{Core, Link},
+        ffi::{self, OpenGlFbo, OpenGlInitParams, RenderContext, RenderParam},
+    },
 };
 use anyhow::{Context as _, Result, bail};
-use gpui::{App, IntoElement, NativeView, Window};
+use gpui::{App, EntityId, IntoElement, NativeView, Window};
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Retained, autoreleasepool},
@@ -70,7 +72,7 @@ const DEPTH: c_int = 8;
 
 #[derive(Default)]
 struct Timing {
-    stats: Stats,
+    stats: PresentationStats,
     last_frame: Option<Instant>,
 }
 
@@ -447,11 +449,16 @@ impl Surface {
         })
     }
 
-    pub fn element(&self) -> impl IntoElement + use<> {
+    pub fn element(&self, _: EntityId) -> impl IntoElement + use<> {
         self.view.clone()
     }
 
-    pub fn stats(&self) -> Stats {
+    /// gpui cuts a hole for the view through whatever is behind it.
+    pub fn shows_through_window(&self) -> bool {
+        false
+    }
+
+    pub fn stats(&self) -> PresentationStats {
         self.renderer.timing.lock().unwrap().stats
     }
 

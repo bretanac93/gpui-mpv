@@ -5,20 +5,25 @@
 //! mpv's render context and every commit of the video. The subsurface is
 //! desynchronized, so video frames reach the screen without waiting for gpui.
 
-use super::Stats;
+use super::placement::{Owner, Placed, follow};
 use crate::{
-    ffi::{self, OpenGlFbo, OpenGlInitParams, RenderContext, RenderParam},
-    player::{Core, Link},
+    Error, PresentationStats,
+    mpv::{
+        engine::{Core, Link},
+        ffi::{self, OpenGlFbo, OpenGlInitParams, RenderContext, RenderParam},
+    },
 };
 use anyhow::{Context as _, Result, anyhow, bail};
-use gpui::{App, Bounds, IntoElement, Pixels, Styled, Window, canvas};
+use gpui::{App, Bounds, EntityId, IntoElement, Pixels, Window, WindowBackgroundAppearance};
 use khronos_egl as egl;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use std::{
     ffi::{CStr, c_char, c_int, c_void},
     ptr,
+    rc::Rc,
     sync::{
         Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
     thread,
@@ -49,6 +54,12 @@ const EGL_PLATFORM_WAYLAND: egl::Enum = 0x31D8;
 /// Areas this thin are layout leftovers. A zero-sized viewport would even be a
 /// protocol error, which ends gpui's connection.
 const HIDDEN_BELOW: i32 = 3;
+
+/// How long a hidden video stays on screen. It has to outlast the gpui frame
+/// that no longer has a hole for it, or the desktop would show for a moment.
+// ponytail: a guess at the longest that a frame takes; a frame callback on
+// gpui's surface would be exact.
+const HIDE_DELAY: Duration = Duration::from_millis(100);
 
 /// Where the video goes.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,6 +93,13 @@ impl Geometry {
         }
     }
 
+    /// Nowhere, and as the same place each time, so that hiding twice is one change.
+    const HIDDEN: Self = Self {
+        position: (0, 0),
+        size: (0, 0),
+        buffer: (0, 0),
+    };
+
     fn is_hidden(&self) -> bool {
         self.size.0 < HIDDEN_BELOW || self.size.1 < HIDDEN_BELOW
     }
@@ -97,7 +115,7 @@ struct Requests {
 
 #[derive(Default)]
 struct Timing {
-    stats: Stats,
+    stats: PresentationStats,
     last_drawn: Option<Instant>,
     /// When the last new frame reached the screen, on the compositor's clock.
     last_shown: Option<Duration>,
@@ -107,6 +125,8 @@ struct Timing {
 struct Shared {
     requests: Mutex<Requests>,
     requested: Condvar,
+    /// The surface has content, if only black.
+    showing: AtomicBool,
     timing: Mutex<Timing>,
 }
 
@@ -484,9 +504,35 @@ struct DisplayPointer(*mut c_void);
 // disconnects it only after `Surface::shut_down`.
 unsafe impl Send for DisplayPointer {}
 
-pub struct Surface {
+/// The surface as gpui's elements see it.
+struct Placement {
     shared: Arc<Shared>,
     subsurface: WlSubsurface,
+}
+
+impl Placed for Placement {
+    fn place(&self, bounds: Bounds<Pixels>, window: &Window) {
+        let geometry = Geometry::new(bounds, window.scale_factor());
+        if self.shared.requests.lock().unwrap().geometry == Some(geometry) {
+            return;
+        }
+        // Takes effect with gpui's next commit, which ends this frame.
+        let (x, y) = geometry.position;
+        self.subsurface.set_position(x, y);
+        self.shared
+            .request(|requests| requests.geometry = Some(geometry));
+    }
+
+    fn hide(&self) {
+        self.shared
+            .request(|requests| requests.geometry = Some(Geometry::HIDDEN));
+    }
+}
+
+pub struct Surface {
+    shared: Arc<Shared>,
+    placement: Rc<Placement>,
+    owner: Owner,
     finished: Receiver<()>,
 }
 
@@ -497,7 +543,7 @@ impl Surface {
             HasWindowHandle::window_handle(window)?.as_raw(),
         );
         let (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(parent)) = handles else {
-            bail!("the window is not a Wayland window");
+            bail!(Error::UnsupportedWindow("it is not a Wayland window"));
         };
         let display = DisplayPointer(display.display.as_ptr());
         let shared = Arc::new(Shared::default());
@@ -505,6 +551,8 @@ impl Surface {
         // after the app has shut this surface down.
         let video = unsafe { Video::new(display.0, parent.surface.as_ptr()) }?;
         let subsurface = video.subsurface.clone();
+        // The video is below the window, so the window has to let it through.
+        window.set_background_appearance(WindowBackgroundAppearance::Transparent);
 
         let (finish, finished) = mpsc::channel();
         thread::Builder::new().name("mpv-render".into()).spawn({
@@ -517,32 +565,26 @@ impl Surface {
             }
         })?;
         Ok(Self {
+            placement: Rc::new(Placement {
+                shared: shared.clone(),
+                subsurface,
+            }),
             shared,
-            subsurface,
+            owner: Owner::default(),
             finished,
         })
     }
 
-    /// An empty area that the video shows through.
-    pub fn element(&self) -> impl IntoElement + use<> {
-        let (shared, subsurface) = (self.shared.clone(), self.subsurface.clone());
-        canvas(
-            |_, _, _| {},
-            move |bounds, (), window, _| {
-                let geometry = Geometry::new(bounds, window.scale_factor());
-                if shared.requests.lock().unwrap().geometry == Some(geometry) {
-                    return;
-                }
-                // Takes effect with gpui's next commit, which ends this frame.
-                subsurface.set_position(geometry.position.0, geometry.position.1);
-                shared.request(|requests| requests.geometry = Some(geometry));
-            },
-        )
-        .absolute()
-        .size_full()
+    pub fn element(&self, id: EntityId) -> impl IntoElement + use<> {
+        follow(id, &self.owner, self.placement.clone())
     }
 
-    pub fn stats(&self) -> Stats {
+    /// While there is no frame, the desktop would show there instead.
+    pub fn shows_through_window(&self) -> bool {
+        self.shared.showing.load(Ordering::Relaxed)
+    }
+
+    pub fn stats(&self) -> PresentationStats {
         self.shared.timing.lock().unwrap().stats
     }
 
@@ -589,8 +631,22 @@ fn render(
             (std::mem::take(&mut requests.frame), requests.geometry)
         };
         let Some(geometry) = geometry else { continue };
-        let resized = current.replace(geometry) != Some(geometry);
         let hidden = geometry.is_hidden();
+        if hidden && current.is_some_and(|current| !current.is_hidden()) {
+            // Cut short when the video is shown again, or has to stop.
+            let requests = shared.requests.lock().unwrap();
+            let (mut requests, _) = shared
+                .requested
+                .wait_timeout_while(requests, HIDE_DELAY, |requests| {
+                    !requests.stop && requests.geometry == Some(geometry)
+                })
+                .unwrap();
+            if requests.geometry != Some(geometry) {
+                requests.frame |= frame;
+                continue;
+            }
+        }
+        let resized = current.replace(geometry) != Some(geometry);
 
         if renderer.is_none() {
             // SAFETY: gpui's display outlives this thread, and `video`, which
@@ -611,6 +667,7 @@ fn render(
         };
 
         if resized && hidden {
+            shared.showing.store(false, Ordering::Relaxed);
             video.surface.attach(None, 0, 0);
             video.surface.commit();
             video.connection.flush().ok();
@@ -638,6 +695,7 @@ fn render(
         // Applies to the commit that the swap makes.
         video.presentation.feedback(&video.surface, &handle, is_new);
         gl.egl.swap_buffers(gl.display, gl.surface)?;
+        shared.showing.store(true, Ordering::Relaxed);
         if is_new {
             mpv.report_swap();
         }

@@ -9,32 +9,66 @@ no copies through the CPU. Your app draws its own controls on top.
 | System | State |
 |---|---|
 | Linux, Wayland | Works. Tested on Hyprland with NVIDIA. X11 is not supported |
-| macOS | Worked as a proof of concept. The library itself has only been type-checked there |
+| macOS | Worked as a proof of concept. The library has only been type-checked there |
 | Windows | Works through [gpui-fast](https://github.com/longbridge/gpui-fast). Frames were lost in some runs while the PC was being used |
 
 The [proof of concept's conclusions](docs/poc/conclusions.md) have the details.
 
 ## Use
 
+`Player` is an entity that plays, and `VideoView` is the element that shows it:
+
 ```rust
-let video = Video::open(window, cx)?;
-video.read(cx).load("film.mkv")?;
+let player = Player::open(window, cx)?;
+player.read(cx).load("film.mkv")?;
+
+// In a view's `render`:
+VideoView::new(&self.player).child(my_controls)
 ```
 
-`Video` is a gpui entity. It has functions to play, pause, seek, set the volume
-and select tracks, and `command` for everything else that mpv can do. Its state
-has the position, duration, tracks and errors, and views that read it stay up to
-date by themselves. Dropping it, or closing its window, stops playback.
+- `Player` plays, pauses, seeks, sets the volume and selects tracks. `command`
+  is for everything else that mpv can do.
+- `player.read(cx).state()` has the position, duration, tracks and errors. Views
+  that read it stay up to date by themselves.
+- `cx.subscribe` to the player for `PlayerEvent`s, such as the end of a video.
+- `VideoView` can go anywhere in a layout, and is styled like any other element.
+  The video hides when its view isn't painted, such as on another tab, and
+  plays on until you pause it.
+- Dropping the player, or closing its window, stops playback.
 
-To put it in a view:
+What to look out for:
 
-- Open the window with `window_background()`, and paint no background behind the
-  video. On Linux the desktop shows through wherever nothing is painted.
-- Add `video.element()`, and wrap what goes over it in `above_video(...)`.
+- Paint no background behind the view, not even the window's. On Linux it would
+  hide the video, and the desktop shows wherever nothing is painted.
 - Call `occlude()` on controls, or on macOS the video takes the mouse.
-- On Windows, build your app with gpui-fast in place of gpui.
+- On Windows, a scrolling parent doesn't crop the video.
 
 [`examples/player.rs`](examples/player.rs) is a complete player.
+
+### With GPUI Kit
+
+[GPUI Kit](https://github.com/longbridge/gpui-kit) 1.2 uses the same gpui. It
+needs its `gpui-fast` feature on Windows, and only there:
+
+```toml
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+gpui-kit = "1.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui-kit = { version = "1.2", default-features = false, features = ["gpui-fast", "component", "assets"] }
+```
+
+Its `Root` paints a background over the whole window. Open the window with
+`cx.open_window` instead of `gpui_kit::open_window`, give `Root` a transparent
+background, and paint the background of your own panels:
+
+```rust
+cx.new(|cx| Root::new(view, window, cx).bg(transparent_black()))
+```
+
+On Windows, GPUI Kit's sheets open behind the video, as only deferred content
+shows above it. Dialogs are fine. Leave the `VideoView` out while a sheet that
+overlaps it is open.
 
 ## libmpv
 

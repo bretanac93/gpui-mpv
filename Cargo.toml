@@ -10,6 +10,7 @@ publish = false
 anyhow = "1"
 libloading = "0.9"
 log = "0.4"
+thiserror = "2"
 
 [dev-dependencies]
 ctrlc = { version = "3", features = ["termination"] }
@@ -24,11 +25,11 @@ gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Official gpui can't place a surface below its content on Windows. Cargo wants
 # another name here, so `lib.rs` renames it back.
-gpui_fast = { package = "gpui-fast", version = "=0.1.24" }
+gpui_fast = { package = "gpui-fast", version = "0.1.25" }
 windows = { version = "0.62", features = ["Win32_Graphics_DirectComposition"] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-gpui_platform_fast = { package = "gpui-fast-platform", version = "=0.1.24" }
+gpui_platform_fast = { package = "gpui-fast-platform", version = "0.1.25" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

@@ -3,35 +3,14 @@
 //! Each provides `Surface` with the same functions:
 //!
 //! - `attach` creates the surface and starts rendering into it.
-//! - `element` is the gpui element that the video shows through.
+//! - `element` is the gpui element that the video shows in. The surface follows
+//!   it, and hides when a frame doesn't paint it.
+//! - `shows_through_window` says whether gpui must leave that area unpainted.
 //! - `stats` says how presentation is going.
 //! - `shut_down` stops rendering and frees mpv's render context.
 
-use std::time::Duration;
-
-/// How frames reached the screen. mpv counts only the frames that it drops itself.
-///
-/// All zero on Windows, where mpv presents by itself.
-#[derive(Clone, Copy, Debug, Default)]
-#[non_exhaustive]
-pub struct Stats {
-    /// New frames drawn.
-    pub drawn: u64,
-    /// New frames that the system never asked us to draw.
-    pub skipped: u64,
-    /// The longest time between two new frames. Pauses and seeks count too.
-    pub longest_gap: Duration,
-    /// The new frame that ended the longest gap, counted from 1.
-    pub longest_gap_frame: u64,
-    /// The longest that drawing and presenting one frame took.
-    pub slowest_frame: Duration,
-    /// New frames that the compositor says it showed. Zero where it can't say.
-    pub shown: u64,
-    /// New frames that the compositor says it never showed.
-    pub discarded: u64,
-    /// The longest time on screen between two new frames.
-    pub longest_shown_gap: Duration,
-}
+#[cfg(not(target_os = "macos"))]
+mod placement;
 
 #[cfg(target_os = "macos")]
 mod macos;

@@ -4,6 +4,7 @@
 //! clear message. A linked one would stop the process before `main`.
 //! Definitions follow `mpv/client.h`, `mpv/render.h` and `mpv/render_gl.h`.
 
+use crate::Error;
 use anyhow::{Result, anyhow, bail};
 use std::ffi::{CStr, c_char, c_double, c_int, c_ulong, c_void};
 
@@ -106,7 +107,9 @@ macro_rules! api {
                         // SAFETY: The signature matches the declaration in
                         // libmpv's headers, and `_library` keeps it loaded.
                         let symbol = unsafe { library.get(concat!($symbol, "\0").as_bytes()) };
-                        *symbol.map_err(|_| anyhow!("libmpv has no {}; it may be too old", $symbol))?
+                        *symbol.map_err(|_| Error::LibmpvUnsupported {
+                            found: format!("it has no {}", $symbol),
+                        })?
                     },)*
                     _library: library,
                 })
@@ -152,27 +155,16 @@ impl Api {
             // SAFETY: libmpv and its dependencies have no load-time code that
             // needs anything from this process.
             .find_map(|name| unsafe { libloading::Library::new(name) }.ok())
-            .ok_or_else(|| {
-                anyhow!(
-                    "libmpv was not found (tried {}). Install mpv 0.42 or later, \
-                     or set GPUI_MPV_LIBMPV to the library's path.",
-                    candidates.join(", ")
-                )
-            })?;
+            .ok_or(Error::LibmpvNotFound { tried: candidates })?;
         let api = Self::from_library(library)?;
 
         // SAFETY: The function takes no arguments and is always safe to call.
         let version = unsafe { (api.client_api_version)() };
         let found = (version >> 16, version & 0xffff);
         if found.0 != MINIMUM_API.0 || found.1 < MINIMUM_API.1 {
-            bail!(
-                "libmpv has client API {}.{}, but {}.{} or a later {}.x is needed (mpv 0.42)",
-                found.0,
-                found.1,
-                MINIMUM_API.0,
-                MINIMUM_API.1,
-                MINIMUM_API.0,
-            );
+            bail!(Error::LibmpvUnsupported {
+                found: format!("it has client API {}.{}", found.0, found.1),
+            });
         }
         Ok(api)
     }
