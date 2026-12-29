@@ -136,7 +136,7 @@ impl Inner {
         let size = (bounds.size.width.0, bounds.size.height.0);
         if size.0 > 0 && size.1 > 0 && self.size.replace(size) != size {
             let size = format!("{}x{}", size.0, size.1);
-            self.link.set(c"d3d11-composition-size", &size);
+            self.link.set("d3d11-composition-size", &size);
         }
         let swapchain = self.link.state().swapchain.filter(|&address| address != 0);
         if swapchain.is_some() && swapchain != self.attached.get() {

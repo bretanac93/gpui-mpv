@@ -10,7 +10,10 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Task, WeakEntity, Window, WindowBounds,
     WindowOptions, actions, canvas, div, prelude::*, px, relative, rgba, size,
 };
-use gpui_mpv::{PlaybackState, Player, PlayerEvent, PresentationStats, TrackKind, VideoView};
+use gpui_mpv::{
+    PlaybackState, Player, PlayerEvent, PlayerOptions, PresentationStats, TrackKind, VideoView,
+    settings::{MIXER_NAME, SUBTITLE_DELAY},
+};
 use std::{
     cell::Cell,
     process::ExitCode,
@@ -27,6 +30,8 @@ actions!(
         SeekForward,
         ToggleFullscreen,
         NextSubtitle,
+        SubtitlesEarlier,
+        SubtitlesLater,
         NextAudio,
         ToggleStats,
         Quit
@@ -34,6 +39,7 @@ actions!(
 );
 
 const SEEK_STEP: f64 = 10.;
+const DELAY_STEP: f64 = 0.1;
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
@@ -83,6 +89,13 @@ impl PlayerView {
             None => tracks.next(),
         };
         player.select_track(kind, next.map(|track| track.id));
+    }
+
+    fn delay_subtitles(&self, step: f64, cx: &App) {
+        let player = self.player.read(cx);
+        if let Some(delay) = player.get(SUBTITLE_DELAY) {
+            player.set(SUBTITLE_DELAY, delay + step);
+        }
     }
 
     fn toggle_stats(&mut self, _: &ToggleStats, _: &mut Window, cx: &mut Context<Self>) {
@@ -222,6 +235,7 @@ impl PlayerView {
         let state = self.player.read(cx).state();
         let mpv = &state.diagnostics;
         let surface = self.player.read(cx).presentation_stats();
+        let subtitle_delay = self.player.read(cx).get(SUBTITLE_DELAY).unwrap_or(0.);
         div()
             .absolute()
             .top(px(24.))
@@ -262,7 +276,10 @@ impl PlayerView {
                     surface.longest_shown_gap.as_millis()
                 ),
                 format!("audio: {}", selected(state, TrackKind::Audio)),
-                format!("subtitles: {}", selected(state, TrackKind::Subtitle)),
+                format!(
+                    "subtitles: {}, delayed by {subtitle_delay:.1} s",
+                    selected(state, TrackKind::Subtitle)
+                ),
             ])
     }
 }
@@ -270,6 +287,8 @@ impl PlayerView {
 impl Render for PlayerView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.player.read(cx).state();
+        // Asks for it before the first key press needs it.
+        self.player.read(cx).get(SUBTITLE_DELAY);
         let error = state.error.is_some().then(|| {
             div()
                 .absolute()
@@ -296,6 +315,12 @@ impl Render for PlayerView {
             }))
             .on_action(cx.listener(|this, _: &NextAudio, _, cx| {
                 this.next_track(TrackKind::Audio, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SubtitlesEarlier, _, cx| {
+                this.delay_subtitles(-DELAY_STEP, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SubtitlesLater, _, cx| {
+                this.delay_subtitles(DELAY_STEP, cx);
             }))
             .on_action(cx.listener(Self::toggle_stats))
             .on_action(|_: &ToggleFullscreen, window, _| window.toggle_fullscreen())
@@ -453,6 +478,8 @@ fn main() -> ExitCode {
             KeyBinding::new("right", SeekForward, None),
             KeyBinding::new("f", ToggleFullscreen, None),
             KeyBinding::new("s", NextSubtitle, None),
+            KeyBinding::new("z", SubtitlesEarlier, None),
+            KeyBinding::new("x", SubtitlesLater, None),
             KeyBinding::new("a", NextAudio, None),
             KeyBinding::new("i", ToggleStats, None),
             KeyBinding::new("q", Quit, None),
@@ -467,8 +494,9 @@ fn main() -> ExitCode {
             ..Default::default()
         };
         let opened = cx.open_window(options, move |window, cx| {
-            let player = Player::open(window, cx).and_then(|player| {
-                player.read(cx).load(&source)?;
+            let options = PlayerOptions::new().with(MIXER_NAME, "gpui-mpv example");
+            let player = Player::open_with(options, window, cx).and_then(|player| {
+                player.read(cx).load(source)?;
                 Ok(player)
             });
             match player {

@@ -48,11 +48,14 @@ pub use ::gpui;
 mod error;
 mod mpv;
 mod player;
+pub mod settings;
+mod source;
 mod state;
 mod surface;
 mod view;
 
 pub use error::{Error, Result};
-pub use player::{Player, PlayerEvent};
+pub use player::{Player, PlayerEvent, PlayerOptions};
+pub use source::Source;
 pub use state::{Diagnostics, PlaybackState, PresentationStats, Track, TrackKind};
 pub use view::VideoView;

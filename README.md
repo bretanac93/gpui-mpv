@@ -27,11 +27,19 @@ VideoView::new(&self.player).child(my_controls)
 ```
 
 - `Player` plays, pauses, seeks, stops, sets the volume and speed, selects
-  tracks and adds subtitle files. `load_at` resumes where the user left off.
+  tracks and adds subtitle files.
   `command` is for everything else that mpv can do.
 - `player.read(cx).state()` has the position, duration, how much is buffered, the
   tracks and errors. Views that read it stay up to date by themselves.
 - The display stays on while a video plays.
+- `player.set(AUDIO_DELAY, 0.2)` changes any of mpv's options, and `player.get`
+  reads them. The [`settings`](src/settings.rs) have types, and you can declare
+  more.
+- `load` also takes a `Source`, which has a start position, HTTP headers and
+  settings for that video only. If a server redirects, the next one gets the
+  headers too.
+- mpv's log goes to the `log` crate under the target `mpv`, without lines that
+  have an address or a header in them.
 - `cx.subscribe` to the player for `PlayerEvent`s, such as the end of a video.
 - `VideoView` can go anywhere in a layout, and is styled like any other element.
   The video hides when its view isn't painted, such as on another tab, and
@@ -97,6 +105,7 @@ a private URL out of the process list.
 | `left`, `right` | Seek 10 seconds |
 | `f` | Fullscreen |
 | `s`, `a` | Next subtitle, next audio track |
+| `z`, `x` | Subtitles earlier, later |
 | `i` | Stats |
 | `q` | Quit |
 

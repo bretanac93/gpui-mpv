@@ -19,6 +19,10 @@ pub enum Error {
     /// A source or a command contained a NUL byte.
     #[error("the text contains a NUL byte")]
     NulByte(#[from] std::ffi::NulError),
+    /// A header's name is empty or has a `:`, or it has a line break, which would
+    /// make it two headers. Or its value ends with a backslash.
+    #[error("an HTTP header is not valid")]
+    InvalidHeader,
     /// The system or mpv refused something that should have worked.
     #[error("{0:#}")]
     Other(anyhow::Error),

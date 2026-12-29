@@ -1,10 +1,11 @@
 use crate::{
-    Error, PlaybackState, PresentationStats, Result, TrackKind,
+    Error, PlaybackState, PresentationStats, Result, Source, TrackKind,
     gpui::{
         AnyElement, App, AppContext as _, Context, Entity, EntityId, EventEmitter, IntoElement,
         Subscription, Task, Window,
     },
     mpv::engine::{Engine, Link},
+    settings::{Property, Setting, Value},
     surface::Surface,
 };
 use std::{sync::Arc, time::Duration};
@@ -29,6 +30,24 @@ pub struct Player {
     playback: Option<Playback>,
     _refresh: Task<()>,
     _subscriptions: [Subscription; 2],
+}
+
+/// Settings that a [`Player`] starts with.
+#[derive(Clone, Default)]
+pub struct PlayerOptions {
+    settings: Vec<(String, String)>,
+}
+
+impl PlayerOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// mpv refusing one is an error of [`Player::open_with`].
+    pub fn with<T: Value>(mut self, setting: Setting<T>, value: impl Into<T>) -> Self {
+        self.settings.push(setting.assign(value));
+        self
+    }
 }
 
 /// Something that happened once, unlike what [`PlaybackState`] holds.
@@ -56,7 +75,16 @@ impl Player {
     /// On Linux this makes the window's background transparent, as the video is
     /// below the window. The desktop shows wherever the app paints nothing.
     pub fn open(window: &mut Window, cx: &mut App) -> Result<Entity<Self>> {
-        let engine = Engine::new()?;
+        Self::open_with(PlayerOptions::new(), window, cx)
+    }
+
+    /// Like [`open`](Self::open), with other settings than the default ones.
+    pub fn open_with(
+        options: PlayerOptions,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Entity<Self>> {
+        let engine = Engine::new(&options.settings)?;
         let link = engine.link().clone();
         let surface = match Surface::attach(link.clone(), window, cx) {
             Ok(surface) => surface,
@@ -138,16 +166,11 @@ impl Player {
     /// Plays a file or URL in place of the current one. A paused player stays
     /// paused.
     ///
-    /// Problems that come up later, such as a missing file, are in
-    /// [`PlaybackState::error`]. The source is never logged.
-    pub fn load(&self, source: &str) -> Result<()> {
-        self.load_at(source, 0.)
-    }
-
-    /// Like [`load`](Self::load), but starts at a position in seconds, such as
-    /// where the user left off.
-    pub fn load_at(&self, source: &str, position: f64) -> Result<()> {
-        self.link.load(source, position).map_err(Error::from)
+    /// Takes a path or URL as text, or a [`Source`] for more control. Problems
+    /// that come up later, such as a missing file, are in
+    /// [`PlaybackState::error`]. The address is never logged.
+    pub fn load(&self, source: impl Into<Source>) -> Result<()> {
+        self.link.load(&source.into())
     }
 
     /// Unloads the source, which leaves the view black. The player can load
@@ -170,11 +193,11 @@ impl Player {
     }
 
     pub fn play(&self) {
-        self.link.set(c"pause", "no");
+        self.link.set("pause", "no");
     }
 
     pub fn pause(&self) {
-        self.link.set(c"pause", "yes");
+        self.link.set("pause", "yes");
     }
 
     pub fn toggle_pause(&self) {
@@ -195,21 +218,43 @@ impl Player {
 
     /// 1 is the normal speed. The pitch of the sound stays the same.
     pub fn set_speed(&self, speed: f64) {
-        self.link.set(c"speed", &speed.to_string());
+        self.link.set("speed", &speed.to_string());
     }
 
     /// In percent. 100 leaves the source's volume as it is.
     pub fn set_volume(&self, volume: f64) {
-        self.link.set(c"volume", &volume.to_string());
+        self.link.set("volume", &volume.to_string());
     }
 
     pub fn set_muted(&self, muted: bool) {
-        self.link.set(c"mute", if muted { "yes" } else { "no" });
+        self.link.set("mute", if muted { "yes" } else { "no" });
     }
 
     /// Selects one of [`PlaybackState::tracks`], or none.
     pub fn select_track(&self, kind: TrackKind, id: Option<i64>) {
         self.link.select_track(kind, id);
+    }
+
+    /// Changes one of mpv's [`settings`](crate::settings), for this source and
+    /// the next ones.
+    pub fn set<T: Value>(&self, setting: Setting<T>, value: impl Into<T>) {
+        let (name, value) = setting.assign(value);
+        self.link.set(&name, &value);
+    }
+
+    /// One of mpv's [`settings`](crate::settings) or properties.
+    ///
+    /// The first call for each only asks mpv, and gives `None`. From then on the
+    /// value is part of the player's state, so a view that calls this while
+    /// rendering is rendered again with it. It is also `None` while mpv has no
+    /// such value.
+    pub fn get<T: Value>(&self, property: impl Into<Property<T>>) -> Option<T> {
+        let property = property.into();
+        let Some(value) = self.state.watched.get(property.name()) else {
+            self.link.watch(property.name());
+            return None;
+        };
+        value.as_deref().and_then(T::from_mpv)
     }
 
     /// Runs any [mpv command](https://mpv.io/manual/stable/#list-of-input-commands),

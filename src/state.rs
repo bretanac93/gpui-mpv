@@ -1,5 +1,7 @@
 //! What mpv says about playback, as plain values.
 
+use std::collections::BTreeMap;
+
 /// What mpv last said about playback.
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
@@ -24,6 +26,8 @@ pub struct PlaybackState {
     /// Why playback failed. Never contains the source.
     pub error: Option<String>,
     pub diagnostics: Diagnostics,
+    /// What `Player::get` was asked for, by mpv's names.
+    pub(crate) watched: BTreeMap<String, Option<String>>,
     /// The address of mpv's swapchain.
     #[cfg(target_os = "windows")]
     pub(crate) swapchain: Option<usize>,
