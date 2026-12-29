@@ -1,10 +1,18 @@
 [package]
 name = "gpui-mpv"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "libmpv video below gpui content, with the app's own controls on top"
+repository = "https://github.com/bretanac93/gpui-mpv"
+keywords = ["gpui", "mpv", "video", "player", "media"]
+categories = ["multimedia::video", "gui"]
+exclude = [".cargo", ".github", "docs", "scripts"]
+# Until it has run on a Mac.
 publish = false
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin"]
 
 [dependencies]
 anyhow = "1"

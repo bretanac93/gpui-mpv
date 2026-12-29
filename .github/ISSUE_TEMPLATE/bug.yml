@@ -1,0 +1,43 @@
+name: Bug
+description: Something doesn't work
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Issues are public.** Leave out private URLs, tokens and file names, also in logs and screenshots.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and what did you expect?
+      description: Include the steps, and whether it also happens with `cargo run --release --example player -- FILE`.
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options: [Linux, macOS, Windows]
+    validations:
+      required: true
+  - type: textarea
+    id: versions
+    attributes:
+      label: Versions and hardware
+      description: The example's stats, on the `i` key, have mpv's version and the video's format.
+      value: |
+        - gpui-mpv:
+        - OS version:
+        - Compositor (Linux):
+        - GPU and driver:
+        - mpv:
+        - Video codec, size and frame rate:
+        - Display scale and refresh rate:
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: Your app's log at the debug level, with the targets `gpui_mpv` and `mpv`. Read it before you post it.
+      render: text

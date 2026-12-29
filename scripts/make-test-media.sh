@@ -1,6 +1,7 @@
 #!/bin/sh
 # Generates the PoC test files into ./media (not tracked by git).
-# Usage: scripts/make-test-media.sh [seconds]
+# Usage: scripts/make-test-media.sh [seconds [tests]]
+# With `tests`, only the files that `cargo test` needs.
 set -eu
 
 seconds="${1:-40}"
@@ -22,10 +23,12 @@ encode() {
 }
 
 encode h264-1080p60 1920x1080 yuv420p libx264 -preset veryfast -crf 20
-encode h264-2160p60 3840x2160 yuv420p libx264 -preset veryfast -crf 20
-encode hevc-1080p60 1920x1080 yuv420p libx265 -preset ultrafast -crf 22 -x265-params log-level=error
-encode hevc-2160p60 3840x2160 yuv420p libx265 -preset ultrafast -crf 22 -x265-params log-level=error
-encode hevc10-2160p60 3840x2160 yuv420p10le libx265 -preset ultrafast -crf 22 -x265-params log-level=error
+if [ "${2:-}" != tests ]; then
+    encode h264-2160p60 3840x2160 yuv420p libx264 -preset veryfast -crf 20
+    encode hevc-1080p60 1920x1080 yuv420p libx265 -preset ultrafast -crf 22 -x265-params log-level=error
+    encode hevc-2160p60 3840x2160 yuv420p libx265 -preset ultrafast -crf 22 -x265-params log-level=error
+    encode hevc10-2160p60 3840x2160 yuv420p10le libx265 -preset ultrafast -crf 22 -x265-params log-level=error
+fi
 
 tracks="media/tracks-1080p60.mkv"
 if [ ! -s "$tracks" ]; then

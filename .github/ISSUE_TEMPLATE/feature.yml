@@ -1,0 +1,15 @@
+name: Feature
+description: Something is missing or awkward
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What does your app need to do?
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: How do you do it today?
+      description: Such as through `Player::command` or your own `Setting`. Say what is awkward about it.

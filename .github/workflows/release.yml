@@ -1,0 +1,36 @@
+# To release: set the version in Cargo.toml, commit, then push a tag such as
+# `v0.1.1`. The first version has to be published by hand with `cargo publish`,
+# as crates.io only then lets a crate name this workflow as a trusted publisher.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: ci
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      # For a token of crates.io's that lasts minutes, in place of a secret.
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag must be the version
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')
+          test "$GITHUB_REF_NAME" = "v$version"
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      # CI has built the package already.
+      - run: cargo publish --locked --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
