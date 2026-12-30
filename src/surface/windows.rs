@@ -4,15 +4,32 @@
 //! mpv draws and presents by itself. This only hands its swapchain to the
 //! visual and passes the size on.
 
-use super::placement::{Owner, Placed, follow};
+use super::{
+    BRIGHTEST, WHITE,
+    placement::{Owner, Placed, follow},
+};
 use crate::{PresentationStats, mpv::engine::Link};
 use anyhow::{Result, anyhow};
 use gpui::{App, Bounds, EntityId, IntoElement, Pixels, Window, WindowCompositionSurface};
-use std::{any::Any, cell::Cell, rc::Rc, sync::mpsc::Receiver, time::Duration};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::{
+    any::Any,
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::mpsc::Receiver,
+    time::Duration,
+};
 use windows::{
     Win32::{
-        Foundation::HANDLE,
-        Graphics::DirectComposition::IDCompositionVisual,
+        Foundation::{HANDLE, HWND},
+        Graphics::{
+            DirectComposition::IDCompositionVisual,
+            Dxgi::{
+                Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, CreateDXGIFactory1,
+                IDXGIFactory1, IDXGIOutput6,
+            },
+            Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
+        },
         System::{
             Power::{PowerCreateRequest, PowerRequestDisplayRequired, PowerSetRequest},
             Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0},
@@ -56,6 +73,40 @@ struct Inner {
     size: Cell<(i32, i32)>,
     /// The swapchain that the visual shows.
     attached: Rc<Cell<Option<usize>>>,
+    display: RefCell<Option<Display>>,
+}
+
+/// The display that the window is on.
+struct Display {
+    monitor: HMONITOR,
+    /// No longer current once a display has changed, such as its HDR mode.
+    factory: IDXGIFactory1,
+}
+
+impl Display {
+    /// The brightest that a monitor can show, in nits. `None` if it is in SDR.
+    fn peak(factory: &IDXGIFactory1, monitor: HMONITOR) -> Option<u32> {
+        // SAFETY: This and the two below only read what Windows knows about its
+        // displays.
+        let adapters = (0..).map_while(|index| unsafe { factory.EnumAdapters1(index) }.ok());
+        let outputs = adapters.flat_map(|adapter| {
+            // SAFETY: As above.
+            (0..).map_while(move |index| unsafe { adapter.EnumOutputs(index) }.ok())
+        });
+        let mut displays = outputs.filter_map(|output| {
+            let output = output.cast::<IDXGIOutput6>().ok()?;
+            // SAFETY: As above.
+            unsafe { output.GetDesc1() }.ok()
+        });
+        let display = displays.find(|display| display.Monitor == monitor)?;
+        let is_hdr = display.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        // Some displays don't say.
+        let peak = match display.MaxLuminance as u32 {
+            0 => 1000,
+            peak => peak.clamp(WHITE, BRIGHTEST),
+        };
+        is_hdr.then_some(peak)
+    }
 }
 
 impl Surface {
@@ -79,6 +130,7 @@ impl Surface {
                 link,
                 size: Cell::default(),
                 attached,
+                display: RefCell::default(),
             }),
             owner: Owner::default(),
         })
@@ -120,6 +172,9 @@ impl Surface {
 
 impl Placed for Inner {
     fn place(&self, bounds: Bounds<Pixels>, window: &Window) {
+        if let Err(error) = self.follow_display(window) {
+            log::error!("the display could not be examined: {error:#}");
+        }
         if let Err(error) = self.try_place(bounds, window.scale_factor()) {
             log::error!("the video could not be placed: {error:#}");
         }
@@ -134,6 +189,32 @@ impl Placed for Inner {
 }
 
 impl Inner {
+    /// Tells the player thread when the video is on another display, or the
+    /// display has switched to or from HDR.
+    fn follow_display(&self, window: &Window) -> Result<()> {
+        let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window)?.as_raw()
+        else {
+            return Ok(());
+        };
+        let window = HWND(handle.hwnd.get() as *mut _);
+        // SAFETY: gpui's window is alive while it paints.
+        let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+        let mut display = self.display.borrow_mut();
+        let is_known = |known: &Display| {
+            // SAFETY: Only asks the factory about itself.
+            let is_current = unsafe { known.factory.IsCurrent() }.as_bool();
+            is_current && known.monitor == monitor
+        };
+        if display.as_ref().is_some_and(is_known) {
+            return Ok(());
+        }
+        // SAFETY: It has no preconditions.
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
+        self.link.display_peak(Display::peak(&factory, monitor));
+        *display = Some(Display { monitor, factory });
+        Ok(())
+    }
+
     fn try_place(&self, bounds: Bounds<Pixels>, scale: f32) -> Result<()> {
         let bounds = bounds.to_device_pixels(scale);
         self.surface.platform_surface()?.set_bounds(bounds)?;
