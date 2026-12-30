@@ -394,6 +394,10 @@ fn command_failed(command: &str, error: &anyhow::Error) -> PlayerEvent {
     }
 }
 
+/// How many requests may pass before the player looks at mpv's events. mpv keeps up
+/// to 1000, and loses the ones after them.
+const REQUESTS_AT_ONCE: usize = 100;
+
 fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
     let mut source = None;
     // What the source is in mpv's playlist. More than one if it is a playlist.
@@ -423,6 +427,7 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
     let mut sample: Option<(PlaybackState, bool)> = None;
     // Tells when the surface has finished, if the player waits for that to quit.
     let mut stopping: Option<Receiver<()>> = None;
+    let mut has_more_requests = false;
     loop {
         // Disconnected means that the surface's thread is gone too.
         if stopping
@@ -432,7 +437,11 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
             return;
         }
         // The requests wait until mpv has nothing more to tell.
-        let mut timeout = if sample.is_some() { 0. } else { 0.1 };
+        let mut timeout = if sample.is_some() || has_more_requests {
+            0.
+        } else {
+            0.1
+        };
         loop {
             // SAFETY: This is the only thread that waits for events, and it is done
             // with one before it waits for the next.
@@ -444,10 +453,17 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
             }
             match event.event_id {
                 ffi::EVENT_NONE => break,
-                ffi::EVENT_SHUTDOWN => {
-                    // The app sent mpv's `quit`. The surface still uses the handle,
-                    // so it has to stay until the player shuts down.
-                    let error = PlaybackError::Other("mpv has quit".into());
+                // The app sent mpv's `quit`, or an event is lost, which could be the
+                // end of the source. The surface still uses the handle, so it has to
+                // stay until the player shuts down.
+                ffi::EVENT_SHUTDOWN | ffi::EVENT_QUEUE_OVERFLOW => {
+                    let reason = if event.event_id == ffi::EVENT_SHUTDOWN {
+                        "mpv has quit"
+                    } else {
+                        core.command(&[c"stop"]).ok();
+                        "mpv sent too many events at once"
+                    };
+                    let error = PlaybackError::Other(reason.into());
                     *lock(&shared.state) = Arc::new(PlaybackState {
                         error: Some(error.clone()),
                         ..Default::default()
@@ -575,13 +591,16 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                 shared.wake_ui();
             }
         }
-        loop {
+        has_more_requests = true;
+        for _ in 0..REQUESTS_AT_ONCE {
             let request = match requests.try_recv() {
                 Ok(request) => request,
-                Err(TryRecvError::Empty) => break,
                 // Nobody is left who could ask it to quit.
                 Err(TryRecvError::Disconnected) if stopping.is_none() => return,
-                Err(TryRecvError::Disconnected) => break,
+                Err(_) => {
+                    has_more_requests = false;
+                    break;
+                }
             };
             next_state = Instant::now();
             // The app may not have heard of the crash when it asked.
@@ -1057,6 +1076,56 @@ mod tests {
         assert!(engine.shut_down(Duration::from_secs(5)));
         // Must not touch the handle, which is gone.
         link.set("pause", "yes");
+    }
+
+    #[test]
+    #[ignore = "needs libmpv and scripts/make-test-media.sh"]
+    fn many_commands_at_once_lose_no_event() {
+        let engine = silent(&[]).unwrap();
+        let link = engine.link().clone();
+        link.surface_ready();
+        link.load(&"media/tracks-1080p60.mkv".into()).unwrap();
+        wait_for(&engine, "playback", |s| s.position.is_some());
+        // The engine can't go on without it, so all of them wait for it.
+        let state = link.shared.state.lock().unwrap();
+        thread::sleep(Duration::from_millis(300));
+        for _ in 0..3000 {
+            link.command(&["script-message", "hello"]).unwrap();
+        }
+        link.stop();
+        link.set("volume", "40");
+        drop(state);
+        wait_for(&engine, "the last command", |s| {
+            s.volume_percent == 40. && s.source.is_none()
+        });
+        assert_eq!(link.crash(), None);
+        assert!(engine.shut_down(Duration::from_secs(3)));
+    }
+
+    #[test]
+    #[ignore = "needs libmpv and scripts/make-test-media.sh"]
+    fn a_lost_event_is_the_end() {
+        let engine = silent(&[]).unwrap();
+        let link = engine.link().clone();
+        link.surface_ready();
+        link.load(&"media/tracks-1080p60.mkv".into()).unwrap();
+        wait_for(&engine, "playback", |s| s.position.is_some());
+        events(&link);
+        let state = link.shared.state.lock().unwrap();
+        thread::sleep(Duration::from_millis(300));
+        for _ in 0..1200 {
+            link.core.command(&[c"script-message", c"hello"]).unwrap();
+        }
+        drop(state);
+        let mut told = Vec::new();
+        wait_for(&engine, "the event and the stop", |_| {
+            told.extend(events(&link));
+            !told.is_empty() && link.core.flag(c"idle-active")
+        });
+        let error = link.crash().unwrap();
+        assert_eq!(link.state().error, Some(error.clone()));
+        assert_eq!(told, [PlayerEvent::Crashed(error)]);
+        assert!(engine.shut_down(Duration::from_secs(3)));
     }
 
     /// Checks playback commands with audio-only playback.
