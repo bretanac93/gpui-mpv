@@ -30,11 +30,13 @@ async fn wait(cx: &AsyncWindowContext, milliseconds: u64) {
 
 async fn measure(player: &Entity<Player>, cx: &mut AsyncWindowContext) -> anyhow::Result<()> {
     // Until it plays, and then until the window has settled.
-    for _ in 0..100 {
-        let drawn = player.read_with(cx, |player, _| player.presentation_stats().drawn);
-        if drawn > 0 {
-            break;
+    let mut attempts = 0;
+    while player.read_with(cx, |player, _| player.presentation_stats().drawn) == 0 {
+        if let Some(error) = player.read_with(cx, |player, _| player.state().error.clone()) {
+            return Err(error.into());
         }
+        anyhow::ensure!(attempts < 100, "no frame was drawn within 20 seconds");
+        attempts += 1;
         wait(cx, 200).await;
     }
     wait(cx, 3_000).await;
