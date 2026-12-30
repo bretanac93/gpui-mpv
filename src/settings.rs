@@ -12,10 +12,12 @@
 //! // For this source only.
 //! let source = Source::new("film.mkv").with(DEINTERLACE, Deinterlace::Auto);
 //! player.read(cx).load(source)?;
-//! // During playback.
-//! player.read(cx).set(SUBTITLE_DELAY, -0.5);
 //! # Ok(())
 //! # }
+//! // During playback, such as when a button is clicked.
+//! fn show_subtitles_earlier(player: &Player) {
+//!     player.adjust(SUBTITLE_DELAY, -0.1);
+//! }
 //! ```
 //!
 //! Common options are predefined. Declare others from [mpv's
