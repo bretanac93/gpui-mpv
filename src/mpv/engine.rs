@@ -20,7 +20,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
     task::{Poll, Waker},
@@ -99,6 +99,10 @@ enum Request {
     AddSubtitle(CString),
     /// The surface can take frames, so a source may load.
     SurfaceReady,
+    /// The brightest that the display can show, as in `Shared::hdr_peak`.
+    DisplayPeak(u32),
+    /// Whether the app wants HDR.
+    Hdr(bool),
     #[cfg(not(target_os = "windows"))]
     SurfaceFailed(String),
     Quit,
@@ -148,6 +152,9 @@ struct Shared {
     changed: AtomicBool,
     /// The task that waits for `changed`.
     waker: Mutex<Option<Waker>>,
+    /// The brightest that mpv draws in PQ, in nits where 203 is the brightness of
+    /// a white window. 0 while it draws in SDR.
+    hdr_peak: AtomicU32,
 }
 
 impl Shared {
@@ -280,6 +287,21 @@ impl Link {
         if self.command(&[command, property, value]).is_err() {
             log::warn!("the value for {property:?} contains a NUL byte");
         }
+    }
+
+    pub fn display_peak(&self, nits: Option<u32>) {
+        self.send(Request::DisplayPeak(nits.unwrap_or(0)));
+    }
+
+    /// How the surface has to label the frames that mpv draws from now on. `None`
+    /// is SDR.
+    #[cfg(not(target_os = "windows"))]
+    pub fn hdr_peak(&self) -> Option<u32> {
+        Some(self.shared.hdr_peak.load(Ordering::Acquire)).filter(|&nits| nits > 0)
+    }
+
+    pub fn allow_hdr(&self, allowed: bool) {
+        self.send(Request::Hdr(allowed));
     }
 
     pub fn surface_ready(&self) {
@@ -428,6 +450,7 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
     // Tells when the surface has finished, if the player waits for that to quit.
     let mut stopping: Option<Receiver<()>> = None;
     let mut has_more_requests = false;
+    let mut hdr = Hdr::default();
     loop {
         // Disconnected means that the surface's thread is gone too.
         if stopping
@@ -535,6 +558,11 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                                 .extend(first..first + i64::from(end.playlist_insert_num_entries));
                         }
                     }
+                }
+                // Right away, as the first frame is about to be drawn.
+                ffi::EVENT_VIDEO_RECONFIG => {
+                    hdr.update(core, shared);
+                    next_state = Instant::now();
                 }
                 // What had ended goes on, perhaps only until the next state.
                 ffi::EVENT_SEEK if phase == Phase::AtEnd => phase = Phase::Loaded,
@@ -666,6 +694,8 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                     watched.retain(|_, count| *count > 0);
                 }
                 Request::SurfaceReady => surface_ready = true,
+                Request::DisplayPeak(nits) => hdr.display_peak = nits,
+                Request::Hdr(allowed) => hdr.is_allowed = allowed,
                 #[cfg(not(target_os = "windows"))]
                 Request::SurfaceFailed(e) => {
                     let e = PlaybackError::Surface(e);
@@ -697,6 +727,7 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                 }
             }
         }
+        hdr.update(core, shared);
         let loaded = matches!(phase, Phase::Loaded | Phase::AtEnd);
         if loaded {
             for subtitle in subtitles.drain(..) {
@@ -745,7 +776,10 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                         .collect(),
                 ),
                 diagnostics: match loaded {
-                    true => core.diagnostics(),
+                    true => Diagnostics {
+                        hdr: hdr.peak > 0,
+                        ..core.diagnostics()
+                    },
                     false => Diagnostics {
                         mpv_version: core.text(c"mpv-version"),
                         ..Default::default()
@@ -755,6 +789,88 @@ fn run(core: &Core, requests: &Receiver<Request>, shared: &Shared) {
                 swapchain: core.parsed(c"display-swapchain"),
             };
             sample = Some((current, is_at_end));
+        }
+    }
+}
+
+/// Switches mpv between HDR and SDR.
+struct Hdr {
+    is_allowed: bool,
+    /// 0 for a display without HDR.
+    display_peak: u32,
+    /// What mpv draws with now, as in `Shared::hdr_peak`.
+    peak: u32,
+    /// What the options for SDR were, which the app may have set.
+    sdr: Vec<(&'static CStr, String)>,
+}
+
+impl Default for Hdr {
+    fn default() -> Self {
+        Self {
+            is_allowed: true,
+            display_peak: 0,
+            peak: 0,
+            sdr: Vec::new(),
+        }
+    }
+}
+
+impl Hdr {
+    /// With their values in HDR. mpv may draw after each change, so the peak comes
+    /// last: with the curve of SDR, it would darken the picture. Back to SDR, it all
+    /// goes in reverse.
+    const OPTIONS: &[(&CStr, &CStr)] = &[
+        // mpv labels its own swapchain, but can't tell what the display takes.
+        #[cfg(target_os = "windows")]
+        (c"target-colorspace-hint", c"yes"),
+        (c"target-trc", c"pq"),
+        (c"target-prim", c"bt.2020"),
+    ];
+    const PEAK: &CStr = c"target-peak";
+
+    fn update(&mut self, core: &Core, shared: &Shared) {
+        let allowed = if self.is_allowed {
+            self.display_peak
+        } else {
+            0
+        };
+        if allowed == 0 && self.peak == 0 {
+            return;
+        }
+        // Without a picture, the one before still decides.
+        let is_hdr = match core.text(c"video-out-params/gamma").as_deref() {
+            Some(gamma) => matches!(gamma, "pq" | "hlg"),
+            None => self.peak > 0,
+        };
+        let peak = if is_hdr { allowed } else { 0 };
+        if peak == self.peak {
+            return;
+        }
+        if self.peak == 0 {
+            let names = Self::OPTIONS.iter().map(|(name, _)| *name);
+            self.sdr = names
+                .chain([Self::PEAK])
+                .map(|name| (name, core.property(name)))
+                .collect();
+        }
+        self.peak = peak;
+        // First, as mpv draws again after a change, with the new label then.
+        shared.hdr_peak.store(peak, Ordering::Release);
+        let set = |name, value: &CStr| {
+            if let Err(error) = core.command(&[c"set", name, value]) {
+                log::error!("mpv could not switch between HDR and SDR: {error:#}");
+            }
+        };
+        let text = |value: String| CString::new(value).expect("mpv's text has no NUL");
+        if peak == 0 {
+            for (name, value) in std::mem::take(&mut self.sdr).into_iter().rev() {
+                set(name, &text(value));
+            }
+        } else {
+            for (name, value) in Self::OPTIONS {
+                set(name, value);
+            }
+            set(Self::PEAK, &text(peak.to_string()));
         }
     }
 }
@@ -899,6 +1015,7 @@ impl Core {
             vo_drops: self.parsed(c"frame-drop-count").unwrap_or(0),
             decoder_drops: self.parsed(c"decoder-frame-drop-count").unwrap_or(0),
             av_offset: self.parsed(c"avsync"),
+            hdr: false,
         }
     }
 
@@ -1211,6 +1328,56 @@ mod tests {
         assert_eq!(link.state().position, None);
         assert_eq!(events(&link), []);
 
+        assert!(engine.shut_down(Duration::from_secs(3)));
+    }
+
+    #[test]
+    #[ignore = "needs libmpv and scripts/make-test-media.sh"]
+    fn hdr_needs_the_video_the_display_and_the_app() {
+        let engine = silent(&[("target-trc".into(), "bt.1886".into())]).unwrap();
+        let link = engine.link();
+        link.surface_ready();
+        link.set("vo", "null");
+        let names = ["target-peak", "target-prim", "target-trc"];
+        let options = || names.map(|name| link.core.property(&CString::new(name).unwrap()));
+        let peak = || link.shared.hdr_peak.load(Ordering::Acquire);
+        let is_sdr = || peak() == 0 && options() == ["auto", "auto", "bt.1886"];
+        let shows = |source, hdr| {
+            wait_for(&engine, "the output to switch", |s| {
+                s.source == Some(source) && s.position.is_some() && s.diagnostics.hdr == hdr
+            });
+        };
+
+        link.display_peak(Some(600));
+        let sdr = link.load(&"media/h264-1080p60.mkv".into()).unwrap();
+        shows(sdr, false);
+        assert!(is_sdr(), "an SDR video");
+
+        let hdr = link.load(&"media/hdr-540p60.mkv".into()).unwrap();
+        shows(hdr, true);
+        assert_eq!(peak(), 600);
+        assert_eq!(options(), ["600", "bt.2020", "pq"]);
+
+        // Also while nothing moves.
+        link.set("pause", "yes");
+        link.allow_hdr(false);
+        shows(hdr, false);
+        assert!(is_sdr(), "the app doesn't want it");
+        link.allow_hdr(true);
+        shows(hdr, true);
+
+        link.display_peak(Some(400));
+        wait_for(&engine, "the other display", |_| options()[0] == "400");
+        assert_eq!(peak(), 400);
+        link.display_peak(None);
+        shows(hdr, false);
+        assert!(is_sdr(), "an SDR display");
+
+        link.display_peak(Some(600));
+        shows(hdr, true);
+        let sdr = link.load(&"media/h264-1080p60.mkv".into()).unwrap();
+        shows(sdr, false);
+        assert!(is_sdr(), "an SDR video after an HDR one");
         assert!(engine.shut_down(Duration::from_secs(3)));
     }
 

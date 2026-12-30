@@ -13,6 +13,11 @@
 #[cfg(any(test, not(target_os = "macos")))]
 mod placement;
 
+/// The brightness of a white window in PQ, in nits. mpv uses the same.
+const WHITE: u32 = 203;
+/// PQ's own limit, in nits.
+const BRIGHTEST: u32 = 10_000;
+
 // Tests use a mock surface. The native one is still compiled.
 #[cfg(test)]
 mod fake;

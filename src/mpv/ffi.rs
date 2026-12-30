@@ -21,6 +21,7 @@ pub const EVENT_START_FILE: c_int = 6;
 pub const EVENT_END_FILE: c_int = 7;
 pub const EVENT_FILE_LOADED: c_int = 8;
 pub const EVENT_IDLE: c_int = 11;
+pub const EVENT_VIDEO_RECONFIG: c_int = 17;
 pub const EVENT_SEEK: c_int = 20;
 pub const EVENT_QUEUE_OVERFLOW: c_int = 24;
 

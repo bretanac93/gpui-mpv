@@ -5,6 +5,9 @@
 //! mpv's render context and every commit of the video. The subsurface is
 //! desynchronized, so video frames reach the screen without waiting for gpui.
 
+mod color;
+
+use self::color::Color;
 use super::placement::{Owner, Placed, follow};
 use crate::{
     Error, PresentationStats,
@@ -36,7 +39,7 @@ use std::{
 use wayland_backend::client::{Backend, ObjectId};
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
-    globals::{GlobalListContents, registry_queue_init},
+    globals::{GlobalList, GlobalListContents, registry_queue_init},
     protocol::{
         wl_compositor::WlCompositor, wl_region::WlRegion, wl_registry::WlRegistry,
         wl_subcompositor::WlSubcompositor, wl_subsurface::WlSubsurface, wl_surface::WlSurface,
@@ -58,6 +61,9 @@ use wayland_protocols::wp::{
 type Egl = egl::DynamicInstance<egl::EGL1_5>;
 
 const EGL_PLATFORM_WAYLAND: egl::Enum = 0x31D8;
+const EGL_PRESENT_OPAQUE: egl::Attrib = 0x31DF;
+const EGL_COLOR_COMPONENT_TYPE: egl::Int = 0x3339;
+const EGL_COLOR_COMPONENT_TYPE_FLOAT: egl::Int = 0x333B;
 
 /// Areas this thin are layout leftovers. A zero-sized viewport would even be a
 /// protocol error, which ends gpui's connection.
@@ -238,7 +244,11 @@ impl Timing {
 }
 
 /// Receives the Wayland events of our own queue.
-struct Events(Arc<Shared>);
+struct Events {
+    shared: Arc<Shared>,
+    /// `None` if the compositor doesn't take HDR.
+    color: Option<Color>,
+}
 
 impl Dispatch<WlRegistry, GlobalListContents> for Events {
     fn event(
@@ -265,7 +275,7 @@ impl Dispatch<WpPresentationFeedback, bool> for Events {
         if !is_new {
             return;
         }
-        let mut timing = lock(&events.0.timing);
+        let mut timing = lock(&events.shared.timing);
         match event {
             wp_presentation_feedback::Event::Presented {
                 tv_sec_hi,
@@ -300,6 +310,7 @@ delegate_noop!(Events: ignore WpPresentation);
 
 /// The video's Wayland objects.
 struct Video {
+    globals: GlobalList,
     connection: Connection,
     queue: EventQueue<Events>,
     /// gpui's.
@@ -349,6 +360,7 @@ impl Video {
         let viewport = viewporter.get_viewport(&surface, &handle, ());
         viewporter.destroy();
         Ok(Self {
+            globals,
             connection,
             queue,
             window: parent,
@@ -374,6 +386,16 @@ impl Drop for Video {
     }
 }
 
+/// How the surface stores its pixels.
+#[derive(Clone, Copy)]
+struct Format {
+    config: egl::Config,
+    /// Bits per color channel.
+    depth: egl::Int,
+    /// It has an alpha channel, which the compositor is told to ignore.
+    has_alpha: bool,
+}
+
 /// An OpenGL context, and the surface that it draws into once there is one.
 struct GlContext {
     egl: Egl,
@@ -387,10 +409,14 @@ struct GlContext {
 struct Gl {
     context: GlContext,
     window: WlEglSurface,
+    sdr: Format,
+    /// `None` if EGL has nothing deeper than 8 bits.
+    hdr: Option<Format>,
+    is_hdr: bool,
 }
 
 impl Gl {
-    /// Makes the context current on this thread.
+    /// Makes the context current on this thread, with an SDR surface.
     ///
     /// # Safety
     ///
@@ -406,32 +432,30 @@ impl Gl {
         egl.initialize(display)?;
         egl.bind_api(egl::OPENGL_API)?;
 
-        let attributes = [
-            egl::SURFACE_TYPE,
-            egl::WINDOW_BIT,
-            egl::RENDERABLE_TYPE,
-            egl::OPENGL_BIT,
-            egl::RED_SIZE,
-            8,
-            egl::GREEN_SIZE,
-            8,
-            egl::BLUE_SIZE,
-            8,
-            egl::NONE,
-        ];
-        let mut configs = Vec::with_capacity(64);
-        egl.choose_config(display, &attributes, &mut configs)?;
         // Exactly 8 bits and no alpha: EGL lists deeper formats first, and the
         // compositor would blend a surface that has an alpha channel.
-        let has = |config, name, bits| {
-            egl.get_config_attrib(display, config, name)
-                .is_ok_and(|found| found == bits)
-        };
-        let config = configs
-            .iter()
-            .copied()
-            .find(|&config| has(config, egl::RED_SIZE, 8) && has(config, egl::ALPHA_SIZE, 0))
+        let sdr = find_format(&egl, display, 8, false, false)?
             .context("EGL has no opaque 8-bit OpenGL format")?;
+        let extensions = egl.query_string(Some(display), egl::EXTENSIONS)?;
+        let extensions = extensions.to_string_lossy();
+        let has = |name| extensions.split(' ').any(|extension| extension == name);
+        // Without the first, a context draws into surfaces of one format only.
+        let hdr = if !has("EGL_KHR_no_config_context") {
+            None
+        } else if let Some(format) = find_format(&egl, display, 10, false, false)? {
+            Some(format)
+        } else if has("EGL_EXT_present_opaque") && has("EGL_EXT_pixel_format_float") {
+            // All that NVIDIA has.
+            find_format(&egl, display, 16, true, true)?
+        } else {
+            None
+        };
+
+        let config = match hdr {
+            // SAFETY: Null is `EGL_NO_CONFIG_KHR`, which the extension allows here.
+            Some(_) => unsafe { egl::Config::from_ptr(ptr::null_mut()) },
+            None => sdr.config,
+        };
         let version = [
             egl::CONTEXT_MAJOR_VERSION,
             3,
@@ -439,33 +463,73 @@ impl Gl {
             3,
             egl::NONE,
         ];
-        let mut context = GlContext {
+        let context = GlContext {
             context: egl.create_context(display, config, None, &version)?,
             egl,
             display,
             surface: None,
         };
-        let egl = &context.egl;
         let window = WlEglSurface::new(surface.id(), size.0, size.1)?;
+        let mut gl = Self {
+            context,
+            window,
+            sdr,
+            hdr,
+            is_hdr: false,
+        };
+        gl.open_surface()?;
+        Ok(gl)
+    }
+
+    fn format(&self) -> Format {
+        self.hdr.filter(|_| self.is_hdr).unwrap_or(self.sdr)
+    }
+
+    /// Replaces the surface with one that is deep enough. The next swap shows it.
+    fn set_hdr(&mut self, is_hdr: bool) -> Result<()> {
+        if is_hdr == self.is_hdr {
+            return Ok(());
+        }
+        self.is_hdr = is_hdr;
+        self.open_surface()
+    }
+
+    fn open_surface(&mut self) -> Result<()> {
+        let Format {
+            config, has_alpha, ..
+        } = self.format();
+        let GlContext {
+            egl,
+            display,
+            context,
+            surface,
+        } = &mut self.context;
+        if let Some(surface) = surface.take() {
+            egl.make_current(*display, None, None, None)?;
+            egl.destroy_surface(*display, surface)?;
+        }
+        let opaque = [
+            EGL_PRESENT_OPAQUE,
+            egl::TRUE as egl::Attrib,
+            egl::ATTRIB_NONE,
+        ];
+        let attributes = if has_alpha { &opaque[..] } else { &opaque[2..] };
         // SAFETY: `window` is a live `wl_egl_window`, which is what the
         // Wayland platform expects. The EGL surface is destroyed first.
-        let surface = unsafe {
+        let new = unsafe {
             egl.create_platform_window_surface(
-                display,
+                *display,
                 config,
-                window.ptr().cast_mut(),
-                &[egl::ATTRIB_NONE],
+                self.window.ptr().cast_mut(),
+                attributes,
             )
         }?;
-        context.surface = Some(surface);
-        // From here on, as only this drops the two in the right order.
-        let gl = Self { context, window };
-        let GlContext { egl, context, .. } = &gl.context;
-        egl.make_current(display, Some(surface), Some(surface), Some(*context))?;
+        *surface = Some(new);
+        egl.make_current(*display, Some(new), Some(new), Some(*context))?;
         // mpv paces the frames. Waiting for the compositor as well would stall
         // this thread whenever the window is out of view.
-        egl.swap_interval(display, 0)?;
-        Ok(gl)
+        egl.swap_interval(*display, 0)?;
+        Ok(())
     }
 
     fn swap_buffers(&self) -> Result<()> {
@@ -478,6 +542,47 @@ impl Gl {
         let surface = surface.context("the video has no EGL surface")?;
         Ok(egl.swap_buffers(*display, surface)?)
     }
+}
+
+/// Compares them here, as `eglChooseConfig` fails on some drivers when nothing
+/// matches.
+fn find_format(
+    egl: &Egl,
+    display: egl::Display,
+    depth: egl::Int,
+    has_alpha: bool,
+    is_float: bool,
+) -> Result<Option<Format>> {
+    let mut configs = Vec::with_capacity(egl.get_config_count(display)?);
+    egl.get_configs(display, &mut configs)?;
+    let get = |config, name| egl.get_config_attrib(display, config, name).unwrap_or(0);
+    let config = configs
+        .into_iter()
+        .filter(|&config| {
+            get(config, egl::SURFACE_TYPE) & egl::WINDOW_BIT != 0
+                && get(config, egl::RENDERABLE_TYPE) & egl::OPENGL_BIT != 0
+                && [egl::RED_SIZE, egl::GREEN_SIZE, egl::BLUE_SIZE]
+                    .iter()
+                    .all(|&color| get(config, color) == depth)
+                && (get(config, egl::ALPHA_SIZE) > 0) == has_alpha
+                && (get(config, EGL_COLOR_COMPONENT_TYPE) == EGL_COLOR_COMPONENT_TYPE_FLOAT)
+                    == is_float
+        })
+        // mpv needs none of these.
+        .min_by_key(|&config| {
+            [
+                egl::CONFIG_CAVEAT,
+                egl::SAMPLES,
+                egl::DEPTH_SIZE,
+                egl::STENCIL_SIZE,
+            ]
+            .map(|name| get(config, name))
+        });
+    Ok(config.map(|config| Format {
+        config,
+        depth,
+        has_alpha,
+    }))
 }
 
 impl Drop for GlContext {
@@ -578,14 +683,14 @@ impl MpvContext {
         unsafe { (self.core.api.render_context_render)(self.context, params.as_mut_ptr()) };
     }
 
-    fn draw(&self, size: (i32, i32)) {
+    fn draw(&self, size: (i32, i32), mut depth: c_int) {
         let mut target = OpenGlFbo {
             fbo: 0,
             w: size.0,
             h: size.1,
             internal_format: 0,
         };
-        let (mut flip, mut depth, mut block) = (1, 8 as c_int, 0 as c_int);
+        let (mut flip, mut block) = (1, 0 as c_int);
         self.render(&mut [
             RenderParam::new(ffi::RENDER_PARAM_OPENGL_FBO, &mut target),
             RenderParam::new::<c_int>(ffi::RENDER_PARAM_FLIP_Y, &mut flip),
@@ -800,17 +905,31 @@ fn render(
     shared: &Arc<Shared>,
     size: (i32, i32),
 ) -> Result<()> {
-    let mut events = Events(shared.clone());
-    let handle = video.queue.handle();
-
     // Before the first layout, as an app can wait for a source to load before it
     // shows the view.
     // SAFETY: gpui's display outlives this thread, and `video`, which owns the
     // surface, outlives `renderer`.
     let gl = unsafe { Gl::new(display.0, &video.surface, size) }?;
+    let handle = video.queue.handle();
+    let mut events = Events {
+        shared: shared.clone(),
+        color: None,
+    };
+    if gl.hdr.is_some() {
+        events.color = Color::new(&video.globals, handle.clone(), &video.surface, link.clone());
+        video.queue.roundtrip(&mut events)?;
+        events.color = events.color.take().filter(Color::supports_hdr);
+    }
+    if let Some(color) = &mut events.color {
+        color.follow_display(&video.surface);
+        // Before a source loads, or it would start in SDR.
+        for _ in 0..3 {
+            video.queue.roundtrip(&mut events)?;
+        }
+    }
     let mpv = MpvContext::new(link.core(), &gl, display.0, shared.clone())?;
-    let renderer = Renderer { mpv, gl };
-    let Renderer { mpv, gl } = &renderer;
+    let mut renderer = Renderer { mpv, gl };
+    let Renderer { mpv, gl } = &mut renderer;
     link.surface_ready();
 
     let mut current = Geometry::HIDDEN;
@@ -869,7 +988,10 @@ fn render(
             continue;
         }
         let started = Instant::now();
-        mpv.draw(geometry.buffer);
+        if let Some(color) = &mut events.color {
+            gl.set_hdr(color.label())?;
+        }
+        mpv.draw(geometry.buffer, gl.format().depth);
         // Applies to the commit that the swap makes.
         video.presentation.feedback(&video.surface, &handle, is_new);
         gl.swap_buffers()?;

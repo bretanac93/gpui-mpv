@@ -184,6 +184,9 @@ pub struct Diagnostics {
     pub decoder_drops: u64,
     /// The audio/video offset in seconds. Negative when the video is ahead.
     pub av_offset: Option<f64>,
+    /// Whether the video is shown in HDR. An HDR video on any other display is
+    /// converted to SDR.
+    pub hdr: bool,
 }
 
 /// Frame presentation statistics.

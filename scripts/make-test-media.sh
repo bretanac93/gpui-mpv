@@ -23,6 +23,9 @@ encode() {
 }
 
 encode h264-1080p60 1920x1080 yuv420p libx264 -preset veryfast -crf 20
+# Only labelled as HDR, which is all that the tests look at.
+encode hdr-540p60 960x540 yuv420p10le libx264 -preset veryfast -crf 26 \
+    -vf setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc
 if [ "${2:-}" != tests ]; then
     encode h264-2160p60 3840x2160 yuv420p libx264 -preset veryfast -crf 20
     encode hevc-1080p60 1920x1080 yuv420p libx265 -preset ultrafast -crf 22 -x265-params log-level=error

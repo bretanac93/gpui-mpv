@@ -13,6 +13,9 @@ The API is not yet stable and may change between releases.
 | macOS | Yes |
 | Windows | With [gpui-fast](https://github.com/longbridge/gpui-fast) |
 
+HDR videos are [shown in HDR](https://docs.rs/gpui-mpv/latest/gpui_mpv/#hdr) on
+displays in HDR mode, and converted to SDR on others.
+
 ## Requirements
 
 You need the shared library from mpv 0.40 or later at runtime, or 0.42

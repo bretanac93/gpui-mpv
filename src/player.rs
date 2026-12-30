@@ -36,6 +36,7 @@ pub struct Player {
 #[derive(Clone, Default)]
 pub struct PlayerOptions {
     settings: Vec<(String, String)>,
+    no_hdr: bool,
     libmpv: Option<PathBuf>,
 }
 
@@ -50,6 +51,13 @@ impl PlayerOptions {
     /// takes precedence.
     pub fn libmpv(mut self, path: impl Into<PathBuf>) -> Self {
         self.libmpv = Some(path.into());
+        self
+    }
+
+    /// Whether HDR videos are shown in HDR on a display that is in HDR mode. On by
+    /// default. See [`Player::set_hdr`].
+    pub fn hdr(mut self, allowed: bool) -> Self {
+        self.no_hdr = !allowed;
         self
     }
 
@@ -155,6 +163,7 @@ impl Player {
         let engine = Engine::new(&options.settings, options.libmpv.as_deref())
             .map_err(Error::from_internal)?;
         let link = engine.link().clone();
+        link.allow_hdr(!options.no_hdr);
         let surface = match Surface::attach(link.clone(), window, cx) {
             Ok(surface) => surface,
             Err(error) => {
@@ -343,6 +352,14 @@ impl Player {
     /// Mutes or unmutes the audio without changing the volume.
     pub fn set_muted(&self, muted: bool) {
         self.link.set("mute", if muted { "yes" } else { "no" });
+    }
+
+    /// Allows or prevents HDR output. Without it, HDR videos are converted to SDR.
+    ///
+    /// [`Diagnostics::hdr`](crate::Diagnostics::hdr) tells whether a video is
+    /// shown in HDR.
+    pub fn set_hdr(&self, allowed: bool) {
+        self.link.allow_hdr(allowed);
     }
 
     /// Seeks to a fraction of the duration, from 0 to 1. Has no effect while

@@ -41,6 +41,7 @@ actions!(
         SubtitlesEarlier,
         SubtitlesLater,
         NextAudio,
+        ToggleHdr,
         ToggleStats,
         Quit
     ]
@@ -55,6 +56,7 @@ struct PlayerView {
     player: Entity<Player>,
     focus: FocusHandle,
     show_stats: bool,
+    allow_hdr: bool,
     /// Where the seek bar was last laid out.
     seek_bar: Rc<Cell<Bounds<Pixels>>>,
     /// The position being dragged to, as a fraction of the duration.
@@ -80,6 +82,7 @@ impl PlayerView {
             player,
             focus,
             show_stats: false,
+            allow_hdr: true,
             seek_bar: Rc::default(),
             dragging: None,
         }
@@ -102,6 +105,11 @@ impl PlayerView {
 
     fn delay_subtitles(&self, step: f64, cx: &App) {
         self.player.read(cx).adjust(SUBTITLE_DELAY, step);
+    }
+
+    fn toggle_hdr(&mut self, _: &ToggleHdr, _: &mut Window, cx: &mut Context<Self>) {
+        self.allow_hdr = !self.allow_hdr;
+        self.player.read(cx).set_hdr(self.allow_hdr);
     }
 
     fn toggle_stats(&mut self, _: &ToggleStats, _: &mut Window, cx: &mut Context<Self>) {
@@ -260,6 +268,7 @@ impl PlayerView {
                     mpv.fps.unwrap_or(0.)
                 ),
                 format!("hwdec-current: {}", text(&mpv.hwdec)),
+                format!("output: {}", if mpv.hdr { "HDR" } else { "SDR" }),
                 format!(
                     "mpv dropped: {} vo, {} decoder",
                     mpv.vo_drops, mpv.decoder_drops
@@ -325,6 +334,7 @@ impl Render for PlayerView {
             .on_action(cx.listener(|this, _: &SubtitlesLater, _, cx| {
                 this.delay_subtitles(DELAY_STEP, cx);
             }))
+            .on_action(cx.listener(Self::toggle_hdr))
             .on_action(cx.listener(Self::toggle_stats))
             .on_action(|_: &ToggleFullscreen, window, _| window.toggle_fullscreen())
             .on_action(|_: &Quit, _, cx| cx.quit())
@@ -412,6 +422,7 @@ fn main() -> ExitCode {
             KeyBinding::new("z", SubtitlesEarlier, None),
             KeyBinding::new("x", SubtitlesLater, None),
             KeyBinding::new("a", NextAudio, None),
+            KeyBinding::new("h", ToggleHdr, None),
             KeyBinding::new("i", ToggleStats, None),
             KeyBinding::new("q", Quit, None),
         ]);

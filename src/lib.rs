@@ -135,6 +135,20 @@
 //!
 //! Use [`Player::command`] to run mpv commands that have no dedicated method.
 //!
+//! # HDR
+//!
+//! An HDR video is shown in HDR while the display is in HDR mode, with highlights
+//! adapted to the display's brightness. On any other display, it is converted to
+//! SDR. [`Diagnostics::hdr`] tells which one applies, and [`Player::set_hdr`] or
+//! [`PlayerOptions::hdr`] turns HDR off.
+//!
+//! On Linux, HDR also needs:
+//!
+//! - a compositor with `wp_color_manager_v1` that supports parametric image
+//!   descriptions, PQ and BT.2020
+//! - a graphics driver with `EGL_KHR_no_config_context` and an opaque 10-bit
+//!   format, or a 16-bit float format with `EGL_EXT_present_opaque`
+//!
 //! # Window and overlay requirements
 //!
 //! - Leave the background behind the video transparent, including the window
