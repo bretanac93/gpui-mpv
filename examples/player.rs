@@ -5,7 +5,7 @@
 //!
 //! - `space`: play or pause. `left`, `right`: seek 10 seconds
 //! - `s`, `a`: next subtitle, next audio track. `z`, `x`: subtitles earlier, later
-//! - `f`: fullscreen. `i`: statistics. `q`: quit
+//! - `f`: fullscreen. `i`: statistics. `q`, Cmd+Q, Ctrl+Q: quit
 
 #[cfg(target_os = "windows")]
 extern crate gpui_fast as gpui;
@@ -425,6 +425,8 @@ fn main() -> ExitCode {
             KeyBinding::new("h", ToggleHdr, None),
             KeyBinding::new("i", ToggleStats, None),
             KeyBinding::new("q", Quit, None),
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("ctrl-q", Quit, None),
         ]);
 
         let bounds = Bounds::centered(None, size(px(1280.), px(720.)), cx);
