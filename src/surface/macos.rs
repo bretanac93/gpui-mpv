@@ -14,6 +14,7 @@
     reason = "OpenGL is the only render API that mpv has on macOS"
 )]
 
+use super::{BRIGHTEST, WHITE};
 use crate::{
     PresentationStats,
     mpv::{
@@ -29,10 +30,13 @@ use objc2::{
     rc::{Retained, autoreleasepool},
     runtime::{NSObjectProtocol, ProtocolObject},
 };
-use objc2_app_kit::NSView;
+use objc2_app_kit::{NSScreen, NSView};
+use objc2_core_foundation::{CFRetained, CFString};
+use objc2_core_graphics::CGColorSpace;
 use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSRect, ns_string};
-use objc2_quartz_core::{CAOpenGLLayer, CATransaction};
+use objc2_quartz_core::{CAOpenGLLayer, CATransaction, kCAContentsFormatRGBA16Float};
 use std::{
+    cell::Cell,
     ffi::{c_char, c_int, c_void},
     ptr::{self, NonNull},
     sync::{
@@ -71,8 +75,8 @@ const GL_DRAW_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
 
 /// `kCGLPFA*` attributes: OpenGL 3.2 core, accelerated, double-buffered.
 const PIXEL_FORMAT: &[c_int] = &[99, 0x3200, 73, 5, 0];
-/// Bits per channel of the layer's buffers. HDR would need a float format.
-const DEPTH: c_int = 8;
+/// The same in 64-bit float color, which HDR needs.
+const HDR_PIXEL_FORMAT: &[c_int] = &[99, 0x3200, 73, 5, 8, 64, 58, 0];
 
 #[derive(Default)]
 struct Timing {
@@ -98,6 +102,8 @@ struct Renderer {
     core: Arc<Core>,
     pixel_format: *mut c_void,
     context: *mut c_void,
+    /// The color space of HDR frames. `None` if the buffers hold only SDR.
+    hdr: Option<CFRetained<CGColorSpace>>,
     /// Null before the render thread creates it and after it frees it.
     mpv: AtomicPtr<RenderContext>,
     /// The render thread drew a new frame and has yet to tell mpv it is shown.
@@ -112,14 +118,20 @@ unsafe impl Send for Renderer {}
 unsafe impl Sync for Renderer {}
 
 impl Renderer {
-    fn new(core: Arc<Core>) -> Result<Self> {
+    fn new(core: Arc<Core>, mut hdr: Option<CFRetained<CGColorSpace>>) -> Result<Self> {
         let mut pixel_format = ptr::null_mut();
         let mut context = ptr::null_mut();
         let mut count = 0;
         // SAFETY: The attributes are zero-terminated and the results are
         // written to live locals. The context retains its pixel format.
         unsafe {
-            CGLChoosePixelFormat(PIXEL_FORMAT.as_ptr(), &mut pixel_format, &mut count);
+            if hdr.is_some() {
+                CGLChoosePixelFormat(HDR_PIXEL_FORMAT.as_ptr(), &mut pixel_format, &mut count);
+            }
+            if pixel_format.is_null() {
+                hdr = None;
+                CGLChoosePixelFormat(PIXEL_FORMAT.as_ptr(), &mut pixel_format, &mut count);
+            }
             if pixel_format.is_null() {
                 bail!("macOS has no accelerated OpenGL 3.2 pixel format");
             }
@@ -133,6 +145,7 @@ impl Renderer {
             core,
             pixel_format,
             context,
+            hdr,
             mpv: AtomicPtr::new(ptr::null_mut()),
             swap_due: AtomicBool::new(false),
             timing: Mutex::default(),
@@ -173,7 +186,8 @@ impl Renderer {
             internal_format: 0,
         };
         let on_main_thread = MainThreadMarker::new().is_some();
-        let (mut flip, mut depth) = (1, DEPTH);
+        let mut flip = 1;
+        let mut depth = if self.hdr.is_some() { 16 } else { 8 };
         // The main thread must not wait for the frame's display time.
         let mut block = c_int::from(!on_main_thread);
         let mut params = [
@@ -337,14 +351,26 @@ define_class!(
 
 impl VideoLayer {
     fn new(renderer: Arc<Renderer>) -> Retained<Self> {
+        let is_deep = renderer.hdr.is_some();
         let layer = Self::alloc().set_ivars(renderer);
         // SAFETY: `init` is the superclass's designated initializer.
         let layer: Retained<Self> = unsafe { msg_send![super(layer), init] };
         layer.setAsynchronous(false);
         layer.setOpaque(true);
+        if is_deep {
+            // SAFETY: A constant of the framework.
+            layer.setContentsFormat(unsafe { kCAContentsFormatRGBA16Float });
+        }
         // Draws a frame at the new size as part of the resize itself.
         layer.setNeedsDisplayOnBoundsChange(true);
         layer
+    }
+
+    /// Labels the next frame.
+    fn set_hdr(&self, is_hdr: bool) {
+        let color_space = self.ivars().hdr.as_deref().filter(|_| is_hdr);
+        self.setWantsExtendedDynamicRangeContent(color_space.is_some());
+        self.setColorspace(color_space);
     }
 }
 
@@ -401,13 +427,20 @@ impl VideoView {
 /// A layer that the render thread may display.
 struct SharedLayer(Retained<VideoLayer>);
 
-// SAFETY: Core Animation allows layers to be displayed from any thread. The
-// render thread does nothing else with it.
+// SAFETY: Core Animation allows layers to be changed and displayed from any
+// thread. The render thread only labels its color and displays it.
 unsafe impl Send for SharedLayer {}
 
 enum Wake {
     Frame,
     Stop,
+}
+
+/// The brightest that a screen can show in PQ. `None` for an SDR screen.
+fn peak(screen: &NSScreen) -> Option<u32> {
+    // How many times brighter than a white window it can get.
+    let headroom = screen.maximumPotentialExtendedDynamicRangeColorComponentValue();
+    (headroom > 1.).then(|| ((headroom * f64::from(WHITE)) as u32).min(BRIGHTEST))
 }
 
 /// Keeps the display on until it is dropped. gpui's own guard only keeps the
@@ -436,6 +469,10 @@ impl Drop for Awake {
 pub struct Surface {
     awake: Option<Awake>,
     view: NativeView,
+    video: Retained<VideoView>,
+    link: Link,
+    /// What the player thread was told last.
+    display_peak: Cell<Option<u32>>,
     renderer: Arc<Renderer>,
     wake: SyncSender<Wake>,
     stopping: Arc<AtomicBool>,
@@ -446,12 +483,22 @@ impl Surface {
     pub fn attach(link: Link, window: &mut Window, cx: &mut App) -> Result<Self> {
         let main_thread = MainThreadMarker::new()
             .context("the video surface must be created on the main thread")?;
-        let renderer = Arc::new(Renderer::new(link.core())?);
+        // The window may move to any of them.
+        let display_peak = NSScreen::screens(main_thread)
+            .iter()
+            .filter_map(|screen| peak(&screen))
+            .max();
+        // By its name, as older systems lack the constant.
+        let pq = CFString::from_str("kCGColorSpaceITUR_2100_PQ");
+        let hdr = display_peak.and_then(|_| CGColorSpace::with_name(Some(&pq)));
+        let renderer = Arc::new(Renderer::new(link.core(), hdr)?);
+        let display_peak = display_peak.filter(|_| renderer.hdr.is_some());
+        link.display_peak(display_peak);
         let layer = VideoLayer::new(renderer.clone());
-        let view = VideoView::new(layer.clone(), main_thread);
+        let video = VideoView::new(layer.clone(), main_thread);
         // SAFETY: The view is a live `NSView` that is in no hierarchy, and gpui
         // retains it.
-        let view = unsafe { NativeView::new(NonNull::from(&*view).cast(), window, cx) }?;
+        let view = unsafe { NativeView::new(NonNull::from(&*video).cast(), window, cx) }?;
         view.set_background(gpui::black(), cx);
 
         // One slot is enough: a wake-up says "look again", not "one more frame".
@@ -461,6 +508,7 @@ impl Surface {
         let layer = SharedLayer(layer);
         thread::Builder::new().name("mpv-render".into()).spawn({
             let (wake, stopping, renderer) = (wake.clone(), stopping.clone(), renderer.clone());
+            let link = link.clone();
             move || {
                 let layer = layer;
                 if let Err(error) = render(&renderer, &layer, wake, &woken, &stopping, &link) {
@@ -472,6 +520,9 @@ impl Surface {
         Ok(Self {
             awake: None,
             view,
+            video,
+            link,
+            display_peak: Cell::new(display_peak),
             renderer,
             wake,
             stopping,
@@ -480,6 +531,15 @@ impl Surface {
     }
 
     pub fn element(&self, _: EntityId) -> impl IntoElement + use<> {
+        // The window can move to another screen at any time.
+        if self.renderer.hdr.is_some()
+            && let Some(screen) = self.video.window().and_then(|window| window.screen())
+        {
+            let peak = peak(&screen);
+            if self.display_peak.replace(peak) != peak {
+                self.link.display_peak(peak);
+            }
+        }
         self.view.clone()
     }
 
@@ -541,9 +601,14 @@ fn render(
     }
     link.surface_ready();
 
+    let mut is_hdr = false;
     while let Ok(Wake::Frame) = woken.recv() {
         if stopping.load(Ordering::Acquire) {
             break;
+        }
+        let was_hdr = std::mem::replace(&mut is_hdr, link.hdr_peak().is_some());
+        if is_hdr != was_hdr {
+            layer.0.set_hdr(is_hdr);
         }
         renderer.present(&layer.0, mpv);
     }
